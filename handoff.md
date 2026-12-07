@@ -7,16 +7,13 @@
 
 ---
 
-## 0. Orientation — first 15 minutes on the new machine
+## 0. Orientation — first 15 minutes
 
-1. **Clone the project** (everything you need is here; this file is the map):
-   ```
-   git clone https://github.com/kevinwross/hyperdeck.git
-   ```
-   Repo owner: `kevinwross` (Kevin). Pushes from a sandboxed agent environment may need credential-manager approval; from a normal terminal `git push` just works.
-2. **Read in this order:** this file → `docs/empirical-findings.md` (the verified model — the single most valuable doc) → `bmd-hyperdeck.md` (protocol reference; at minimum §2 connection semantics, §6 commands, §11 gotos/play, §13 transport info, §32–33).
-3. **Verify the test deck is reachable from this machine** (`192.168.10.153`), then run the read-only probe: `node probes/probe.js 192.168.10.153`. Requirements: Node.js (developed on v26; anything modern works — probes are dependency-free) and git.
-4. If the deck is unreachable from the new machine, ask the user before assuming anything — all empirical results below were measured on that LAN.
+(The project is already cloned on this machine; `git pull` if you want the latest.)
+
+1. **Read in this order:** this file → `docs/empirical-findings.md` (the verified model — the single most valuable doc) → `bmd-hyperdeck.md` (protocol reference; at minimum §2 connection semantics, §6 commands, §11 gotos/play, §13 transport info, §32–33).
+2. **Verify the test deck is reachable from this machine** (`192.168.10.153`), then run the read-only probe: `node probes/probe.js 192.168.10.153`. Requirements: Node.js (developed on v26; anything modern works — probes are dependency-free) and git.
+3. If the deck is unreachable, ask the user before assuming anything — all empirical results below were measured on that LAN.
 
 ## 1. Mission (the user's requirements, unchanged)
 
@@ -49,7 +46,7 @@ The real-world cadence (user's words): the production workflow is roughly **reco
 
 | Fact | Value |
 |---|---|
-| Address | `192.168.10.153` (verify reachability from the new machine) |
+| Address | `192.168.10.153` (verify reachability from this machine) |
 | Model / name / id | HyperDeck Studio HD Mini · "Wide Recorder" · `7c2e0d19cc1b` |
 | Software / protocol | **8.5.2** / Ethernet protocol 1.18 / REST 1.0.0 |
 | Media | sd1 mounted (`UNTITLED`), ~235 GB free of 255.9 GB; 32 `testbench_*.mp4` clips from our tests + 16 pre-existing clips |
@@ -109,7 +106,7 @@ Known harness lessons baked into the scripts (keep them if you extend): quiet-pe
 
 ## 6. Recommended next actions (in order)
 
-1. **On the new machine:** clone, run `probes/probe.js` against the deck, confirm the environment (Node version, reachability). Note: the old machine's sandbox had quirks (broken schannel HTTPS → git needed `http.sslBackend=openssl`; credential manager needed escalated approval to push; PowerShell child-output piping denied). Those were *that* sandbox's artifacts — the new machine may differ; don't chase them unless you hit them.
+1. **On this machine:** run `probes/probe.js` against the deck and confirm the environment (Node version, reachability). Note: the old machine's sandbox had quirks (broken schannel HTTPS → git needed `http.sslBackend=openssl`; credential manager needed escalated approval to push; PowerShell child-output piping denied). Those were *that* sandbox's artifacts — this machine may differ; don't chase them unless you hit them.
 2. **Phase 0 with the user (the only hard decision):** timecode/reference architecture for the rack — chained master deck (TC + reference loop-through) vs external LTC/genlock; identical config + firmware fleet-wide; one DF/NDF policy. Bench has no sync source, so this is untestable until fleet hardware exists.
 3. **Fleet probe (read-only)** as units become available: adapt `probe.js`; capture model, firmware, config, `reference locked`, ports per deck. Never hardcode command support by firmware version — use the `commands` XML response.
 4. **Phase 1 — controller skeleton** (the actual build): small daemon (Python or Node; no preference recorded — Node keeps the probes reusable). Requirements now firm from the experiments: connection pool with one persistent socket per deck; preamble handling; watchdog management; reconnect→re-read-state; record-start verification (never time from acks); input-signal guard; **Ethernet for control + precise positioning; REST/websocket for status/verification/events**; verify-after-every-write; **dry-run mode first**, exercised against the bench unit read-only.
@@ -127,9 +124,9 @@ Known harness lessons baked into the scripts (keep them if you extend): quiet-pe
 
 ## 8. Side notes
 
-- **Side project (not part of this repo):** `dsh-pdf-reader` — a dependency-free DSH tool bundle at `C:\Users\kevin\repos\dshtools\dsh-pdf-reader\` on the *old* machine, used to read the manuals. Not needed for HyperDeck work; if the new machine lacks it, nothing here breaks (PDFs are in `docs/` and can be read with any PDF tool).
+- **Side project (not part of this repo):** `dsh-pdf-reader` — a dependency-free DSH tool bundle at `C:\Users\kevin\repos\dshtools\dsh-pdf-reader\` on the *old* machine, used to read the manuals. Not needed for HyperDeck work; if this machine lacks it, nothing here breaks (PDFs are in `docs/` and can be read with any PDF tool).
 - **User/identity:** Kevin (`kevinwross`, kevinro@live.com). Communication style: direct, technical, incremental — he prefers being asked when a genuine decision point arises, and told when something contradicts expectations.
-- **Git:** `origin` = `https://github.com/kevinwross/hyperdeck.git`, branch `main`. Commit history starts at `d60f4fb` (initial import); this handoff update will be the second commit.
+- **Git:** `origin` = `https://github.com/kevinwross/hyperdeck.git`, branch `main`. Commit history starts at `d60f4fb` (initial import). Pushes from a sandboxed agent environment may need credential-manager approval; from a normal terminal `git push` just works.
 
 ## 9. Artifact inventory
 
