@@ -3,6 +3,8 @@
 **Written:** 2026-12-06 (evening, America/Los_Angeles) · **Replaces:** the original handoff of the same name (preserved in git history, commit `d60f4fb`)
 **Status:** research + empirical validation complete · **implementation not started** · **For:** a fresh session on a different machine
 
+**Update 2026-12-06 (late evening):** the test bench is now **4 units** — see `testbench.md` for the surveyed roster (3 recorders + `.153`, the designated **TC master**; chain liveness *not yet confirmed*). Fleet firmware has been updated to **9.0.2 / protocol 1.19**; everything in §4 was verified on 8.5.2 / 1.18 and **must be re-validated on 9.0.2 before being treated as current**. Planning decisions since this handoff: frames internally / timecode at the boundary and across decks; per-deck sync tiers (TC-chained / reference-only / standalone) with an offset-map contingency for non-TC units; capability profiles instead of firmware-version branching.
+
 ---
 
 ## 0. Orientation — first 15 minutes on the new machine
@@ -142,9 +144,30 @@ Known harness lessons baked into the scripts (keep them if you extend): quiet-pe
 | `docs/RESTAPIForHyperDeck.pdf` | official REST API manual (47 pp., Dec 2024) |
 | `docs/HyperDeckWSControl.yaml` | websocket schema served by the deck itself (AsyncAPI 2.6.0) |
 | `docs/HyperDeckRESTControl.yaml` | REST schema served by the deck itself (62 KB, full endpoint schemas) |
+| `docs/RESTControlDemo.html` | BMD official single-file REST demo (Oct 2024, MIT) — prior art, see §10 |
+| `testbench.md` | current 4-unit bench inventory, roles, firmware, open items |
 | `probes/probe.js` | read-only port/Ethernet/REST probe |
 | `probes/probe2.js` | REST + websocket probe |
 | `probes/record-test.js` | timed record experiment (one plane, verified) |
 | `probes/workflow-test.js` | full workflow test, N iterations per plane |
 | `probes/position-sweep-eth.js` / `position-sweep.js` | position sweeps (Ethernet / REST) |
 | `probes/test-pdf-reader.mjs` | legacy side-project harness — ignore |
+
+## 10. Prior art — BMD RESTControlDemo (`docs/RESTControlDemo.html`)
+
+Blackmagic's official single-file REST demo (dated 2024-10-21, MIT-licensed). Reviewed 2026-12-06 for controller-design ideas.
+
+**Worth borrowing:**
+1. **Device-as-profile abstraction** — device classes (`HyperDeckDevice`, `HyperDeck83Device`, `CameraDevice`, …) are objects carrying their own endpoint map + poll-route list, selected at runtime by *probing what responds* (`/system/product` check with fallback chain), never by version number. Matches our capability-profile design for the mixed fleet.
+2. **Single state cache fed by both planes** — everything reads one `apiState` cache keyed by REST route; websocket `propertyValueChanged` events and polling write into the same cache; UI never fetches live. Validates our REST/websocket = status plane split. Poll only routes with no websocket equivalent (they note `/system/videoFormat` has none).
+3. **Subscribe = initial snapshot** — the deck returns current `values` for every property in the subscribe response; a fresh subscription replaces an initial GET storm. Useful for reconnect logic.
+4. **Reconnect → reinstate subscriptions** — subscriptions are saved on socket close and re-sent on reopen. Same discipline as our reconnect → re-read-state rule (ours also re-sends `watchdog: period: 0`).
+5. **Clip-based seeking via `timelineIn`** — their seek is `PUT /transports/0/playback {position: clip.timelineIn}` using `/timelines/0` clip data (`timelineIn`, `timelineInTimecode`, `inTimecode`); confirms the fields our TC→(clip, frame) resolution layer needs.
+
+**Where it falls short for us (keeps our architecture as-is):**
+- No verification anywhere (fire-and-forget record/seek; no readback) — unacceptable for record-all / play-at-TC automation where ack ≠ rolling.
+- REST-only positioning — inherits the keyframe quantization (±15 frames); no Ethernet frame-exact plane.
+- Uses deprecated `PUT /transports/0/play|record|stop` for the camera class (their own comment); endpoint semantics vary by device class — another reason profiles beat version checks.
+- Single-device: no fan-out, no watchdog handling, no dry-run.
+
+**Verdict:** prior art for the profile-based device abstraction and the websocket-first state cache with subscribe-as-snapshot. It changes nothing in our verified architecture; it reinforces that Blackmagic's own demo skips the verification our experiments proved necessary.
