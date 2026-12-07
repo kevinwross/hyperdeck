@@ -1,6 +1,6 @@
 # HyperDeck Empirical Findings — Test-Bench Field Notes
 
-**Compiled:** 2026-12-06 · **Updated:** 2026-12-07T04:38:20-08:00 (§11: TC chain, record-format rule) · **Device:** HyperDeck Studio HD Mini "Wide Recorder", 192.168.10.153, unique id `7c2e0d19cc1b`
+**Compiled:** 2026-12-06 · **Updated:** 2026-12-07T07:52-08:00 (§12: morning pre-flight — post-idle transient, gate hardening) · **Device:** HyperDeck Studio HD Mini "Wide Recorder", 192.168.10.153, unique id `7c2e0d19cc1b`
 **Firmware:** originally verified on software **8.5.2** / protocol 1.18; **re-verified on 9.0.2 / 1.19 at 1080p60** (see §10) · REST API 1.0.0 · **Media:** sd1, ~235 GB free of 255.9 GB
 **Unit status:** dedicated test-bench fixture for controller development (slated for the production rack later — the handoff's "in production" note is superseded).
 
@@ -219,6 +219,31 @@ The controller must make the **TC master selectable**: whichever unit is designa
 
 ---
 
+## 12. Morning pre-flight 2026-12-07 — post-idle transient & hardened gates
+
+Two fan-out runs (`probes/fanout-record.js`, REST-only) shortly after the fleet had sat idle ~10+ min (last activity: the 07:41 read-only probe). Run 1 failed the readiness criteria; run 2, minutes later, matched the §11 model exactly.
+
+### Run 1 — `preflight-1207`, 15 s commanded — ❌ chain not synced at record time `[VERIFIED]`
+- **Start-TC spread:** .151 `07:45:25:14` (earliest), .227 `07:45:25:16` (+2 fr), **.153 master `07:45:27:40` (+146 fr / +2.4 s)**, **.238 `07:45:28:46` (+212 fr / +3.5 s)**. Not one outlier unit — the whole stamping was chaotic.
+- **Durations vs the 15 s command:** 901 / 1111 / 1547 / 1632 fr (15.0 / 18.5 / 25.8 / 27.2 s @60) — three units ran **3.5–12 s past the stop command** despite every stop verifying `recording: false`.
+- **Roll latency 3.6 s** on all four (vs 196 ms in run 2); the **master's TC liveness read failed outright** during the pre-take sample and the probe continued anyway.
+- Re-read after full finalization: identical values — the files are genuinely that long with those start TCs. Not a readback artifact.
+- **Display-level samples looked deceptively healthy:** the three readable slaves were within ~20 fr (~0.3 s) of each other at both samples — yet record-time stamps diverged by seconds. Display sampling can miss desync that manifests at roll time.
+
+### Run 2 — `preflight-1207b`, 10 s commanded — ✅ clean, matches §11 `[VERIFIED]`
+- Start TCs `07:47:11:37–38` on all four — **1-frame spread**; durations 609–610 fr ≈ 10.1 s; roll 196 ms on all four; all liveness reads fine (master included); all stops verified.
+
+### Interpretation `[INFERENCE]`
+A transient post-idle state: run 1 was the first REST write after a long idle period, and the chain/TC engines evidently were not in their steady locked state (cf. §11's automatic re-lock within seconds of reconnect, and the episode where a config write appeared to restart the TC engines). The chain stabilized on its own between the runs. Not yet characterized — **watch for it: the first coordinated action after idle is the risky one.**
+
+### Controller rules added
+1. **The pre-take gate must abort on any TC read failure.** A unit whose TC cannot be sampled is a unit whose sync cannot be proven; do not record on its behalf. (Run 1's master read failed and the old probe waved it through.)
+2. **Display-level lockstep among the readable units is not sufficient evidence** of record-time sync (run 1). The post-take `startTimecode` presence + cross-unit tolerance check (§11) remains mandatory, not optional.
+3. **Add a duration-vs-commanded post-take check.** Stop/roll latency varies with deck state (run 1: up to 12 s of overshoot); a clip much longer or shorter than commanded signals the same unhealthy state as TC drift.
+4. Probe hardened the same day: `fanout-record.js`'s liveness step is now a **hard gate** — any TC read failure, any non-advancing TC, or a lockstep spread > 1 s aborts the run before any recording.
+
+---
+
 ## Repro
 
 ```
@@ -228,5 +253,5 @@ node probes/record-test.js ethernet 30               # one timed 30 s record exp
 node probes/workflow-test.js ethernet 5 192.168.10.153 60   # full workflow, N iterations, fps
 node probes/position-sweep-eth.js 25000 25100 192.168.10.153 60   # Ethernet position sweep
 node probes/position-sweep.js 25000 25100 192.168.10.153 60       # REST position sweep
-node probes/fanout-record.js fanout 15                            # 4-unit TC liveness check + fan-out record + sync report (§11)
+node probes/fanout-record.js fanout 15                            # 4-unit TC liveness GATE (hard abort) + fan-out record + sync report (§11/§12)
 ```

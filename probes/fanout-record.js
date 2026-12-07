@@ -1,11 +1,13 @@
 // Fan-out record + TC-chain sync test across the four bench units.
 //
 // What it does:
-//   1. TC liveness check — samples GET /transports/0/timecode on every unit
-//      twice, 4 s apart. On a working chain all display TCs advance in
-//      lockstep (within ~1 frame); a frozen or diverging TC exposes a dead
-//      chain BEFORE any recording (see empirical-findings §11: decks can
-//      hold hours-old TC).
+//   1. TC liveness GATE — samples GET /transports/0/timecode on every unit
+//      twice, 4 s apart. HARD gate (empirical-findings §11/§12): any read
+//      failure, any non-advancing TC, or a lockstep spread > TC_SYNC_TOLERANCE_SEC
+//      aborts the run BEFORE any recording. A frozen or diverging TC exposes a
+//      dead chain early; a unit we cannot sample is a unit we cannot prove
+//      synced (run-1 incident: a failed master read was ignored and the take
+//      stamped seconds-divergent start TCs).
 //   2. Pre-flight — stops anything already recording, waits for SDI signal,
 //      snapshots the clip list per unit.
 //   3. Fan-out record — POST /transports/0/record {recording:true, clipName}
@@ -34,6 +36,11 @@ const HOSTS = [
 ];
 const CLIP = process.argv[2] || 'fanout';
 const REC_SEC = parseInt(process.argv[3], 10) || 15;
+// Lockstep tolerance for the pre-take gate, in seconds. Sampling skew between
+// units is tens of ms (single-threaded servers answer sequentially); real
+// chain desync shows up as seconds. 1 s is generous against skew and still
+// catches the §12 run-1 drift. Mixed rates are handled by comparing seconds.
+const TC_SYNC_TOLERANCE_SEC = 1.0;
 const BASE = '/control/api/v1';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -113,17 +120,44 @@ function tcToFrames(tc, fps) {
 (async () => {
   const report = [];
 
-  // ---- 1. TC liveness: advancing + lockstep across the chain? ----
-  console.log('===== TC LIVENESS CHECK (samples 4 s apart) =====');
+  // ---- 1. TC liveness GATE: sampled twice, advancing, lockstep (hard abort) ----
+  console.log('===== TC LIVENESS GATE (samples 4 s apart, aborts on failure) =====');
+  const fpsPerHost = new Map();
+  await Promise.all(HOSTS.map(async ([h]) => {
+    fpsPerHost.set(h, fpsOf(await inputSignal(h)) || 60);
+  }));
   const s1 = await Promise.all(HOSTS.map(async ([h]) => [h, await tcSample(h)]));
   await sleep(4000);
   const s2 = await Promise.all(HOSTS.map(async ([h]) => [h, await tcSample(h)]));
+  let gateFail = false;
   for (let i = 0; i < HOSTS.length; i++) {
     const [host, role] = HOSTS[i];
+    const fps = fpsPerHost.get(host) || 60;
     const a = s1[i][1], b = s2[i][1];
-    if (!a || !b) { console.log(`${host} [${role}]: timecode read failed`); continue; }
-    console.log(`${host} [${role}]: display ${a.display} -> ${b.display} | timeline ${a.timeline} -> ${b.timeline}`);
+    if (!a || !b) {
+      console.log(`${host} [${role}]: TC READ FAILED — cannot prove sync`);
+      gateFail = true;
+      continue;
+    }
+    const advancing = tcToFrames(b.display, fps) > tcToFrames(a.display, fps);
+    console.log(`${host} [${role}]: display ${a.display} -> ${b.display} | timeline ${a.timeline} -> ${b.timeline}${advancing ? '' : '  <-- NOT ADVANCING'}`);
+    if (!advancing) gateFail = true;
   }
+  if (!gateFail) {
+    // lockstep spread at sample 2, in seconds (units may be at different rates)
+    const secs = s2.map(([h, tc], i) => ({ h, sec: tcToFrames(tc.display, fpsPerHost.get(h) || 60) / (fpsPerHost.get(h) || 60) }));
+    const spread = Math.max(...secs.map((s) => s.sec)) - Math.min(...secs.map((s) => s.sec));
+    console.log(`lockstep spread at sample 2: ${(spread * 1000).toFixed(0)} ms (tolerance ${TC_SYNC_TOLERANCE_SEC * 1000} ms)`);
+    if (spread > TC_SYNC_TOLERANCE_SEC) {
+      console.log('CHAIN NOT IN LOCKSTEP — aborting');
+      gateFail = true;
+    }
+  }
+  if (gateFail) {
+    console.log('\nTC LIVENESS GATE FAILED — not recording. Re-sample / fix the chain, then re-run (findings §12).');
+    process.exit(1);
+  }
+  console.log('gate passed — all units advancing and lockstep\n');
 
   // ---- 2. Pre-flight: not recording, signal present, clip snapshot ----
   for (const [host, role] of HOSTS) {
@@ -192,7 +226,14 @@ function tcToFrames(tc, fps) {
     r.result = { fresh };
     console.log(`${r.host} [${r.role}]:`);
     for (const c of fresh) {
-      console.log(`  NEW CLIP: ${c.filePath} | start TC ${c.startTimecode} | dur ${c.durationTimecode} | ${c.frameCount} fr | ${c.videoFormat && c.videoFormat.name}`);
+      // duration-vs-commanded sanity (§12 rule 3): stop/roll latency varies
+      // with deck state; a clip far off the commanded length flags the same
+      // unhealthy state as TC drift.
+      const fps = fpsOf(c.videoFormat && c.videoFormat.name) || 60;
+      const durSec = (c.frameCount || 0) / fps;
+      const off = Math.abs(durSec - REC_SEC) > Math.max(2, REC_SEC * 0.25)
+        ? '  <-- DURATION OFF COMMAND (§12 rule 3)' : '';
+      console.log(`  NEW CLIP: ${c.filePath} | start TC ${c.startTimecode} | dur ${c.durationTimecode} | ${c.frameCount} fr | ${c.videoFormat && c.videoFormat.name}${off}`);
     }
     if (!fresh.length) console.log('  (no new clip found)');
   }
