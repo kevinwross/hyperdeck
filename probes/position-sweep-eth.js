@@ -1,7 +1,7 @@
 // Ethernet position sweep: for x in [from..to], send `goto: timeline: x`, then
 // read `transport info` and report x, y (timeline field), delta=y-x, t (timecode),
 // t_frames (timecode converted at the timeline frame rate).
-// Usage: node probes/position-sweep-eth.js [from=25000] [to=25100] [host]
+// Usage: node probes/position-sweep-eth.js [from=25000] [to=25100] [host] [fps=30]
 //
 // One persistent socket (watchdog disabled) for the whole sweep. Read-only except
 // for the goto moves themselves. 443/HTTPS intentionally unused.
@@ -9,7 +9,7 @@ const net = require('net');
 const HOST = process.argv[4] || '192.168.10.153';
 const FROM = parseInt(process.argv[2], 10) || 25000;
 const TO = parseInt(process.argv[3], 10) || 25100;
-const FPS = 30; // timeline is 1080p30 in this region
+const FPS = parseInt(process.argv[5], 10) || 30; // timeline frame rate for TC->frames
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

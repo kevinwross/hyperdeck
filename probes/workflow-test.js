@@ -2,7 +2,7 @@
 // (timed at the 3x setting) -> jog back 3s (frame-exact) -> jog fwd 27 frames
 // (frame-exact) -> play 12s -> stop -> wait 5s. Repeated N times on one plane.
 //
-// Usage: node probes/workflow-test.js <ethernet|rest> [iterations=5] [host=192.168.10.153]
+// Usage: node probes/workflow-test.js <ethernet|rest> [iterations=5] [host=192.168.10.153] [fps=30]
 //
 // Firmware facts this harness is built around (all empirically verified on
 // sw 8.5.2, 1080p30 timeline, see docs/record-test-results.md):
@@ -25,7 +25,7 @@ const PLANE = (process.argv[2] || 'ethernet').toLowerCase();
 const ITERS = parseInt(process.argv[3], 10) || 5;
 const HOST = process.argv[4] || '192.168.10.153';
 const BASE = '/control/api/v1';
-const FPS = 30;              // timeline is 1080p30 (verified)
+const FPS = parseInt(process.argv[5], 10) || 30; // timeline frame rate (30 or 60)
 const REC_SEC = 30;
 const JOG_FWD_SEC = 24;      // footage seconds
 const JOG_BACK_SEC = 3;
@@ -36,7 +36,7 @@ const JUNK = 8;              // wall seconds for the timed 3x jog phase (24s foo
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---------- frames <-> TC (NDF, 30 fps) ----------
+// ---------- frames <-> TC (NDF, at FPS) ----------
 function framesToTC(f) {
   const neg = f < 0; f = Math.abs(f);
   const ff = f % FPS, s = Math.floor(f / FPS);

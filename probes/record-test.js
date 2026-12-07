@@ -26,11 +26,21 @@ const POLLS_AT = [2, 5, 10, 15, 20, 25].filter((s) => s < DUR_SEC);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- REST ----------
-function rest(method, path, body) {
+// 'Connection: close' + explicit Content-Length + retries: the deck's
+// single-threaded server can be busy (e.g. finalizing a just-recorded file)
+// and hang; a timed-out request is retried on a fresh connection. Chunked
+// bodies are never used (they hang the server — see empirical-findings §4).
+function restOnce(method, path, body) {
   return new Promise((resolve, reject) => {
+    const headers = { 'User-Agent': 'record-test', Connection: 'close' };
+    let payload = null;
+    if (body) {
+      payload = JSON.stringify(body);
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
     const req = http.request(
-      { host: HOST, port: 80, path: BASE + path, method, timeout: 5000,
-        headers: body ? { 'Content-Type': 'application/json', 'User-Agent': 'record-test' } : { 'User-Agent': 'record-test' } },
+      { host: HOST, port: 80, path: BASE + path, method, timeout: 8000, headers },
       (res) => {
         let data = '';
         res.on('data', (c) => { data += c; });
@@ -41,11 +51,24 @@ function rest(method, path, body) {
         });
       }
     );
-    req.on('timeout', () => { req.destroy(); reject(new Error('rest timeout ' + path)); });
+    req.on('timeout', () => { req.destroy(); reject(new Error('rest timeout ' + method + ' ' + path)); });
     req.on('error', reject);
-    if (body) req.write(JSON.stringify(body));
+    if (payload) req.write(payload);
     req.end();
   });
+}
+async function rest(method, path, body) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await restOnce(method, path, body);
+    } catch (e) {
+      lastErr = e;
+      if (!/timeout|ECONNRESET|EPIPE/.test(String(e.message))) throw e;
+      await sleep(500 * (attempt + 1)); // deck may be finalizing a file
+    }
+  }
+  throw lastErr;
 }
 
 async function clipSnapshot() {

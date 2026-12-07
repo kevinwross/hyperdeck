@@ -1,7 +1,7 @@
 # HyperDeck Empirical Findings — Test-Bench Field Notes
 
 **Compiled:** 2026-12-06 · **Device:** HyperDeck Studio HD Mini "Wide Recorder", 192.168.10.153, unique id `7c2e0d19cc1b`
-**Firmware:** software 8.5.2 · Ethernet protocol 1.18 · REST API 1.0.0 · **Media:** sd1, ~235 GB free of 255.9 GB
+**Firmware:** originally verified on software **8.5.2** / protocol 1.18; **re-verified on 9.0.2 / 1.19 at 1080p60** (see §10) · REST API 1.0.0 · **Media:** sd1, ~235 GB free of 255.9 GB
 **Unit status:** dedicated test-bench fixture for controller development (slated for the production rack later — the handoff's "in production" note is superseded).
 
 **How this relates to the other docs**
@@ -10,7 +10,7 @@
 - `docs/record-test-results.md`, `docs/workflow-test-results.md` — raw experiment logs (timed-record and full-workflow runs).
 - `probes/*.js` — the reproducible test scripts.
 
-**Confidence labels.** `[VERIFIED]` = reproduced across many trials/sweeps. `[OBSERVED]` = seen once or a few times. `[INFERENCE]` = reasoned, not directly proven. **All findings are firmware-specific (sw 8.5.2, HD Mini) — re-validate on other firmware/models before assuming they hold fleet-wide.**
+**Confidence labels.** `[VERIFIED]` = reproduced across many trials/sweeps. `[OBSERVED]` = seen once or a few times. `[INFERENCE]` = reasoned, not directly proven. **Findings were established on sw 8.5.2 and re-verified on 9.0.2 where §10 says so (positioning, recording); still HD-Mini-specific — re-validate on other models, and re-check anything §10 marks as not re-tested before relying on it fleet-wide.**
 
 ---
 
@@ -24,13 +24,13 @@ The two control planes position *fundamentally differently*. This was establishe
 - **Caution:** Ethernet's `transport info` → `timecode` field is **not** the absolute position. It is a clip-relative content timecode equal to `position − clip_start − 1`. Use the **`timeline`** field for position; ignore `timecode` for positioning.
 
 ### REST (`PUT /transports/0/playback {position}`) — keyframe-quantized
-- Lands on the **nearest keyframe within the containing clip**. Keyframe grid = `clip_start + 30·k` (GOP = **30 frames = 1 s** at 1080p30 H.264Medium).
-- **Nearest**, not round-up/down. **Exact ties (±15) round down** — confirmed at 1018→1003, 1048→1033, 1078→1063 (sweep 1000–1100) and 25020→25005, 25050→25035, 25098→25083 (sweep 25000–25100).
+- Lands on the **nearest keyframe within the containing clip**. Keyframe grid = `clip_start + GOP·k`, where **GOP = 1 second of footage** (30 frames at 30 fps, 60 frames at 60 fps — verified on 9.0.2 at 1080p60, §10; H.264Medium).
+- **Nearest**, not round-up/down. **Exact ties (±GOP/2) round down** — confirmed at 30 fps (1018→1003, 1048→1033, 1078→1063, 25020→25005, 25050→25035, 25098→25083) and at 60 fps (25050→25020, 20032→20002 in the §10 re-verification).
 - **Grid phase is clip-relative and resets at clip boundaries.** Confirmed live at the 25083 boundary (phase ≡15 mod 30 before, ≡3 mod 30 after), and predicted+confirmed for clip_start 913 (≡13 mod 30 → keyframes 1003/1033/1063/1093).
-- **Error bound:** ±15 frames mid-clip; **can exceed GOP/2 near a clip's tail** (observed −17 at x=25082: the containing clip's last keyframe is 25065 and the next keyframe lives in the next clip, unreachable from below).
+- **Error bound:** ±GOP/2 mid-clip (±15 @30 fps, ±30 @60 fps); **can exceed GOP/2 near a clip's tail** (at 30 fps observed −17 at x=25082: the containing clip's last keyframe was 25065 and the next keyframe lived in the next clip, unreachable from below).
 - **No cross-clip snapping:** a position inside clip A never snaps to a keyframe in clip B.
 - REST `timecode` always reflects the **landed** position (`t_frames == y`, 101/101) — trustworthy as "where you actually are."
-- **Predictable:** because `clip_start` comes from `/timelines/0` and GOP = 30, the REST landing point is computable in advance. This was proven by the predict-then-verify exercise on 1000–1100 (exact match).
+- **Predictable:** because `clip_start` comes from `/timelines/0` and GOP = fps frames (1 s), the REST landing point is computable in advance. Proven twice by predict-then-verify (1000–1100 at 30 fps; 25000–25100 and 20000–20060 at 60 fps in §10).
 
 ### Cross-plane offset `[OBSERVED, consistent]`
 A persistent **~1-frame representational offset** exists between Ethernet's timeline/`goto` coordinate and REST's `position`/content-timecode coordinate (`goto N` ↔ REST N−1; clip boundary reads 25083 in REST vs 25084 in Ethernet's timecode reset; Ethernet timecode = position − clip_start − 1). Within each plane it is consistent, so **readback-and-trim deltas cancel it** — but do not assume the two coordinates are bit-identical.
@@ -38,7 +38,7 @@ A persistent **~1-frame representational offset** exists between Ethernet's time
 ### Positioning rules for the controller
 1. **Frame-exact positioning → Ethernet** `goto` / `jog: timecode`. This is the only plane that lands off-keyframe.
 2. **REST is coarse only** (±15, quantized). For fine positioning over REST: coarse-move → **read back** landed y → trim with Ethernet `jog: timecode: ±(target−y)`. Or just use Ethernet.
-3. If a REST-only path is ever required, pre-compute keyframe targets (`clip_start + 30k`) — but **always read back**; the deck, not the arithmetic, is the source of truth.
+3. If a REST-only path is ever required, pre-compute keyframe targets (`clip_start + GOP·k`, GOP = fps frames) — but **always read back**; the deck, not the arithmetic, is the source of truth.
 
 ---
 
@@ -117,22 +117,62 @@ What we can state with confidence, and the rules that follow:
 
 ## 9. Open questions / not yet validated
 
-- **GOP for other formats/rates/models.** Verified 30 frames at 1080p30 H.264Medium only. The rack also has 1080p60 clips (grid untested); other codecs/formats may differ.
-- **Firmware/model variance.** Whether REST keyframe snapping, watchdog defaults, and the chunked hang behave identically on other firmware or HyperDeck models.
+- **GOP for other formats/rates/models.** Verified GOP = 1 s of footage: 30 frames at 1080p30, 60 frames at 1080p60 (re-verified on 9.0.2, §10), H.264Medium. Other codecs/formats (e.g. H.264High or ProRes-capable models) may differ; other rates untested.
+- **Firmware/model variance.** Positioning + recording re-verified on 9.0.2 (§10); the watchdog default and the chunked-body hang were *not* re-tested on 9.0.2 (clients should disable the watchdog and never chunk regardless), and other models are untested.
 - **Hardware sync** (TC/reference chaining, `record trigger: recordbit/timecoderun`, remote-output loop) — untested; bench is an HD Mini with no sync source, and the remote-loop path needs Plus/Pro models.
-- **Multi-deck fan-out** — only one deck tested so far.
+- **Multi-deck fan-out** — two of four units exercised individually (`.153`, `.238`); coordinated multi-deck operations untested.
 - **Ethernet `timecode` field origin** — consistently `position − clip_start − 1`, but the exact internal reason isn't fully explained.
 - **REST keyframe pre-computation as a primary path** — proven predictable, but not yet exercised as the controller's actual positioning route (Ethernet trim remains the recommended precise path).
+
+---
+
+## 10. Re-verification on firmware 9.0.2 / 1080p60 (2026-12-06, late evening)
+
+The fleet was updated **8.5.2 / 1.18 → 9.0.2 / 1.19** and the timeline format is now **1080p60**. Re-ran the positioning sweeps, recording tests and workflow on the bench. Predictions were stated before each sweep and then checked.
+
+### Positioning — unchanged model, GOP scales with rate `[VERIFIED]`
+Sweeps: `.153` frames 25000–25100 (101 pts, inside `Match 101.mp4`, clip start 0) and `.238` frames 20000–20060 (61 pts, inside `HyperDeck_0003.mp4`, clip start 10762).
+
+- **Ethernet `goto: timeline: N` is still frame-exact**: `timeline` field == N, delta 0 — 101/101 on `.153`; 60/61 on `.238` (one transport-info read came back without fields at x=20037; a 6-position retry re-read it correctly — a reader-side race, not firmware).
+- **REST `PUT position` is still keyframe-quantized, nearest-neighbor, ties-down, clip-relative** — and the predicted GOP=60 hypothesis matched **exactly** on both units:
+  - `.153`: landings only **{25020, 25080}**; segments [25000–25050]→25020 and [25051–25100]→25080. (GOP=30 would have shown five landing points; it didn't.)
+  - `.238`: landings only **{20002, 20062}**; segments [20000–20032]→20002 and [20033–20060]→20062 (clip start 10762 + 60·k).
+  - **GOP = 60 frames (1 s) at 60 fps** — i.e. the grid is `clip_start + fps·k`, **1 second of footage**, not a fixed 30 frames. (The 8.5.2 data had GOP=30 at 30 fps — same 1 s rule.)
+  - Ties still round down (25050→25020, 20032→20002). REST `timecode` still equals the landed position on every row.
+- **Ethernet `timecode` field still carries the −1 clip-relative offset** (`position − clip_start − 1`; at 60 fps: x=25000 → `00:06:56:39` = 24999). Use the `timeline` field for position.
+
+### Recording — unchanged behavior `[VERIFIED]`
+30 s commanded, prefix `testbench`, input 1080p30 present, timeline 1080p60:
+
+| Plane | Ack | Start latency | File | Duration |
+|---|---|---|---|---|
+| Ethernet | `200 ok` | 3887 ms | `testbench_0034.mp4` | 1673 fr @60 fps = 00:00:27:53 |
+| REST | HTTP 204 | 318 ms | `testbench_0035.mp4` | 1818 fr @60 fps = 00:00:30:18 |
+
+Both: exactly one file, stop verified, playback-safe preview. Ack ≠ rolling still holds (Ethernet's ack preceded actual roll by ~4 s; REST was near-immediate). Note the recorded file is **1080p60 (timeline format)** even though the SDI input is 1080p30 — the deck records at the timeline rate.
+
+### Workflow — 2 iterations per plane `[VERIFIED]`
+Full loop (record 30 s → rewind → timed 3x jog fwd 24 s → jog back 3 s → jog fwd 27 frames → play 12 s → stop), fps 60:
+
+- **Ethernet: 2/2 clean.** All moves landed target −1 (the habitual `goto` offset), **zero corrections**. Timed 3x jog ran 3.08–3.25×. Plays hit the timeline end early (expected with 30 s clips).
+- **REST: 2/2 complete.** Rewind exact (0 corrections); jog-fwd and jog-back exact (1 correction each); **the +27-frame fine jog fails as predicted — error −27, uncorrectable.** Root cause matches the model: the target sits inside the same 60-frame keyframe cell as the current position, so the PUT snaps straight back to the same keyframe (at 30 fps this same step showed the equivalent +3-keyframe effect). Confirms: **REST cannot do sub-GOP moves; frame-level trim is Ethernet-only.** Playback ended early as expected.
+- This is the same behavior as 8.5.2, now with the GOP scaled to 60 — the controller design (Ethernet for precision positioning, REST for status/coarse) stands unchanged.
+
+### Client-robustness fix found during re-verification
+The first REST recording attempt timed out on `GET /transports/0/record` while the deck was finalizing the just-recorded 24 MB file (single-threaded HTTP server). `probes/record-test.js` was brought up to the same discipline as `workflow-test.js`: `Connection: close`, explicit `Content-Length`, 8 s timeout, and 3 retries on timeout/ECONNRESET. The re-run then passed. This reinforces §4: REST clients must retry, and should never issue a write while the deck is finalizing media.
+
+### Fleet assumption
+`.153` (timecode input `external`) and `.238` (timecode input `internal`, the config outlier) produced **identical positioning mechanics** — config flags do not affect positioning. This supports the "same characteristics" assumption across the four identical HD Minis for the controller's positioning layer.
 
 ---
 
 ## Repro
 
 ```
-node probes/probe.js 192.168.10.153          # read-only port/Ethernet/REST probe
-node probes/probe2.js 192.168.10.153         # REST /control/api/v1 + websocket
-node probes/record-test.js ethernet 30       # one timed 30 s record experiment
-node probes/workflow-test.js ethernet 5      # full workflow, N iterations
-node probes/position-sweep-eth.js 1000 1100  # Ethernet position sweep
-node probes/position-sweep.js 1000 1100      # REST position sweep
+node probes/probe.js 192.168.10.153                  # read-only port/Ethernet/REST probe
+node probes/probe2.js 192.168.10.153                 # REST /control/api/v1 + websocket
+node probes/record-test.js ethernet 30               # one timed 30 s record experiment
+node probes/workflow-test.js ethernet 5 192.168.10.153 60   # full workflow, N iterations, fps
+node probes/position-sweep-eth.js 25000 25100 192.168.10.153 60   # Ethernet position sweep
+node probes/position-sweep.js 25000 25100 192.168.10.153 60       # REST position sweep
 ```

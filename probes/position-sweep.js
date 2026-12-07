@@ -1,6 +1,6 @@
 // Position sweep: for x in [from..to], PUT position x via REST, read back the
 // landed position y and the timecode t, report x, y, delta=y-x, t.
-// Usage: node probes/position-sweep.js [from=25000] [to=25100] [host]
+// Usage: node probes/position-sweep.js [from=25000] [to=25100] [host] [fps=30]
 //
 // NOTE: 443/HTTPS intentionally unused (deck accepts TCP on 443 but never
 // completes TLS; HTTPS not required on this private network). REST writes must
@@ -9,6 +9,7 @@ const http = require('http');
 const HOST = process.argv[4] || '192.168.10.153';
 const FROM = parseInt(process.argv[2], 10) || 25000;
 const TO = parseInt(process.argv[3], 10) || 25100;
+const FPS = parseInt(process.argv[5], 10) || 30; // timeline frame rate for TC->frames
 const BASE = '/control/api/v1';
 const SETTLE_MS = 450; // wait after PUT before reading back (deck is single-threaded)
 
@@ -41,11 +42,11 @@ async function reqRetry(method, path, body) {
   }
   throw last;
 }
-// timeline "HH:MM:SS:FF" -> frames at 30 fps (NDF)
+// timeline "HH:MM:SS:FF" -> frames at FPS (NDF)
 function tcToFrames(tc) {
   if (!tc) return null;
   const p = tc.split(':').map(Number);
-  return ((p[0] * 3600 + p[1] * 60 + p[2]) * 30) + p[3];
+  return ((p[0] * 3600 + p[1] * 60 + p[2]) * FPS) + p[3];
 }
 
 (async () => {
