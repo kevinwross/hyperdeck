@@ -1,6 +1,6 @@
 # HyperDeck Empirical Findings — Test-Bench Field Notes
 
-**Compiled:** 2026-12-06 · **Device:** HyperDeck Studio HD Mini "Wide Recorder", 192.168.10.153, unique id `7c2e0d19cc1b`
+**Compiled:** 2026-12-06 · **Updated:** 2026-12-07T04:38:20-08:00 (§11: TC chain, record-format rule) · **Device:** HyperDeck Studio HD Mini "Wide Recorder", 192.168.10.153, unique id `7c2e0d19cc1b`
 **Firmware:** originally verified on software **8.5.2** / protocol 1.18; **re-verified on 9.0.2 / 1.19 at 1080p60** (see §10) · REST API 1.0.0 · **Media:** sd1, ~235 GB free of 255.9 GB
 **Unit status:** dedicated test-bench fixture for controller development (slated for the production rack later — the handoff's "in production" note is superseded).
 
@@ -119,8 +119,8 @@ What we can state with confidence, and the rules that follow:
 
 - **GOP for other formats/rates/models.** Verified GOP = 1 s of footage: 30 frames at 1080p30, 60 frames at 1080p60 (re-verified on 9.0.2, §10), H.264Medium. Other codecs/formats (e.g. H.264High or ProRes-capable models) may differ; other rates untested.
 - **Firmware/model variance.** Positioning + recording re-verified on 9.0.2 (§10); the watchdog default and the chunked-body hang were *not* re-tested on 9.0.2 (clients should disable the watchdog and never chunk regardless), and other models are untested.
-- **Hardware sync** (TC/reference chaining, `record trigger: recordbit/timecoderun`, remote-output loop) — untested; bench is an HD Mini with no sync source, and the remote-loop path needs Plus/Pro models.
-- **Multi-deck fan-out** — two of four units exercised individually (`.153`, `.238`); coordinated multi-deck operations untested.
+- **Hardware sync** — TC daisy chaining now **verified** on the bench (§11, 2026-12-07: 4 units, ≤1 frame start-TC spread at 1080p60, working with `reference locked: false` — genlock/reference chaining itself remains untested). `record trigger: recordbit/timecoderun` and the remote-output loop are untested; the remote-loop path needs Plus/Pro models.
+- **Multi-deck fan-out** — four-unit fan-out recordings + TC-chain sync verified (§11); hardware-triggered fan-out (`recordbit`/`timecoderun`) still untested.
 - **Ethernet `timecode` field origin** — consistently `position − clip_start − 1`, but the exact internal reason isn't fully explained.
 - **REST keyframe pre-computation as a primary path** — proven predictable, but not yet exercised as the controller's actual positioning route (Ethernet trim remains the recommended precise path).
 
@@ -149,7 +149,7 @@ Sweeps: `.153` frames 25000–25100 (101 pts, inside `Match 101.mp4`, clip start
 | Ethernet | `200 ok` | 3887 ms | `testbench_0034.mp4` | 1673 fr @60 fps = 00:00:27:53 |
 | REST | HTTP 204 | 318 ms | `testbench_0035.mp4` | 1818 fr @60 fps = 00:00:30:18 |
 
-Both: exactly one file, stop verified, playback-safe preview. Ack ≠ rolling still holds (Ethernet's ack preceded actual roll by ~4 s; REST was near-immediate). Note the recorded file is **1080p60 (timeline format)** even though the SDI input is 1080p30 — the deck records at the timeline rate.
+Both: exactly one file, stop verified, playback-safe preview. Ack ≠ rolling still holds (Ethernet's ack preceded actual roll by ~4 s; REST was near-immediate). Note the recorded file is **1080p60 (timeline format)** even though the SDI input is 1080p30 — the deck records at the timeline rate. **(Correction 2026-12-07, §11:** this claim is contradicted by two verified runs where recordings followed the SDI *input* rate despite 1080p60 slot/timeline/default settings. The conditions of this §10 run were not re-verified; treat "records at input rate" as the operative rule until reconciled.)
 
 ### Workflow — 2 iterations per plane `[VERIFIED]`
 Full loop (record 30 s → rewind → timed 3x jog fwd 24 s → jog back 3 s → jog fwd 27 frames → play 12 s → stop), fps 60:
@@ -166,6 +166,59 @@ The first REST recording attempt timed out on `GET /transports/0/record` while t
 
 ---
 
+## 11. TC chain verification, record-format rule, fleet unification (2026-12-07T04:38:20-08:00)
+
+Four fan-out record runs (`probes/fanout-record.js`) across all four bench units, plus config changes and physical inspection. This section supersedes parts of §9/§10 and adds new controller rules.
+
+### Chain topology & config `[VERIFIED]`
+- Physical daisy chain, inspected on the rack: **.153 TC-out → .227 TC-in → .227 out → .238 in → .238 out → .151 in**.
+- `.153` = TC master, `timecode input: internal` (generator); `.227`/`.238`/`.151` = `external`. Written via Ethernet `configuration: timecode input:` with readback verification.
+- Fleet config after 2026-12-07: all four on sw 9.0.2 / proto 1.19, H.264Medium/AAC, `default standard: 1080p60` (unified — was 1080i60 / 1080p24 / 1080p24 / 1080p5994), slot/timeline 1080p60.
+
+### TC sync across the chain `[VERIFIED — 3 chained fan-out runs]`
+- 15 s fan-out recordings, REST `POST /transports/0/record` with `clipName`; every run: all four acked 204, all rolls confirmed, all stops verified.
+- Start-TC spread: **≤2 frames at a 1080p30 source** (04:21:12:08/09/10/10), **≤1 frame at a 1080p60 source** (04:32:54:38/38/39/39). Roll latency identical (37 ms) on all four in the final run. No cumulative hop penalty observed at this scale (hop-1 +0–1 fr, hop-3 +1 fr).
+- **Pre-take chain-check primitive:** sample `GET /transports/0/timecode` on every unit twice ~4 s apart. On a working chain all display TCs advance in lockstep within ~1 frame. Read-only, cheap — run it before any coordinated record.
+- **`reference locked` is NOT a TC-chain indicator:** it read `false` on all units throughout, including runs with verified ≤1-frame TC sync. It reports genlock/reference state only. Gate TC readiness on the lockstep sample above, not on `reference locked`.
+
+### Frozen-TC failure mode `[OBSERVED — the reason for the liveness check]`
+- The first fan-out (before the chain was confirmed working) stamped wildly divergent start TCs: two units stamped TC **frozen for hours** — frame-identical to display reads taken ~15 min earlier, and `.151`'s clip TC then *ran* from that frozen start for its full duration — while two others tracked wall clock. Start TCs differed by **hours**; nothing was chained in practice.
+- Writing `timecode input` config appeared to restart the TC engines on the two units that subsequently began tracking `[INFERENCE — causality not confirmed]`.
+- Rules: never assume a deck's TC is live — **sample it**; verify chain lockstep before coordinated recordings; a frozen deck can still ack, roll, record, and stop "successfully" while stamping garbage TC.
+
+### Chain disconnect & failure modes `[VERIFIED — 2026-12-07 disconnect test]`
+- **Head disconnect:** `.153` (master/generator) physically disconnected from the chain. Master unaffected (it generates its own TC); **all three slaves' display TC dropped to `00:00:00:00` immediately and stayed there** (two samples 4 s apart, no advance). Daisy-chain single point of failure: one cable at the head kills the whole downstream chain.
+- **Silent TC loss during recording:** with the chain dead, all three slaves still acked the record command, rolled within 2 ms of each other, recorded a full 15 s at 1080p60, and stopped cleanly — but their clips carry **no start timecode** (`startTimecode` undefined in `/clips`), while the master stamped normally. Nothing in the control flow reports the failure.
+- **Automatic re-lock:** reconnecting the cable re-locked the chain within seconds with no config change or reset on the slaves — all four display TCs within 1 frame and advancing in lockstep.
+- **Timezone discriminator** (settles "chain-fed vs. own-clocks"): `.227`'s onboard timezone set to UTC-7, the others UTC-8. `.227`'s display TC still matched the master within 2 frames, and a fan-out record stamped **all four units at the identical frame (0 spread)**. Combined with the disconnect result (slaves zero out instead of falling back to their own clocks), a synced deck's TC is demonstrably **feed-derived, not clock-derived**.
+- **Two distinct failure signatures**, both of which record "successfully": (1) *frozen stale TC* — hours-old value held (the run-1 incident above); (2) *zero-on-disconnect* — `00:00:00:00`, no advance. Only TC sampling and clip readback tell them apart.
+- **Controller gates — both required:**
+  - **Pre-take:** sample `GET /transports/0/timecode` on every unit twice ~4 s apart; proceed only if all are advancing and mutually within tolerance. Catches dead chains and frozen TC before media is written.
+  - **Post-take:** verify every clip's `startTimecode` exists and matches across units within tolerance before declaring the take good. Catches silent TC loss that no command ack would reveal.
+
+### Record format follows the SDI input rate `[VERIFIED — corrects §10]`
+- 1080p30 source with slot/timeline/default-standard **all 1080p60** → all four files recorded **1080p30**. The deck does not upconvert.
+- 1080p60 source (identical deck settings) → **1080p60** files, 899–900 fr for the 15.0 s command.
+- §10's "records at the timeline rate" claim is contradicted; its conditions were not re-verified. **Operative rule: recording format = input format.** Controller implication: check `GET /transports/0/inputVideoFormat` against the intended fleet format as a record guard, and treat a format mismatch as a hard fail, not a warning.
+
+### Timeline rebuild rule `[VERIFIED]`
+- After **every recording**, the deck rebuilds the timeline containing clips matching the new clip's format; incompatible clips **drop off the timeline** (files remain on disk). Observed across three format flips (1080p60↔1080p30 recordings), each time wiping the previous format's content off the timeline.
+- `slot select: video format: X` (Ethernet) rescans the disk and rebuilds the timeline with **all** clips of format X — the recovery/fleet-unification tool (used to restore Match/Playoff content after the 1080p30 recordings). REST equivalents: `PUT /timelines/0/videoFormat`, `POST /timelines/0/rebuild` (rebuilds per default standard).
+- Hygiene: mixed-format recordings churn the timeline; keep source format and slot format aligned, and re-run the `slot select` rebuild after any format change.
+
+### Smaller protocol facts `[VERIFIED]`
+- **REST `clipName`:** the deck appends the container extension itself — pass the bare name (`fanout` → `fanout.mp4`; passing `fanout.mp4` yields `fanout.mp4.mp4`).
+- **`identify: enable: true`** (Ethernet; same feature as REST `PUT /system/identify`) flashes the front panel to locate a unit physically; it **auto-exits after ~10 s** on both planes. Verified on all four units; complements unique-id keying for rack work.
+- **No clock/NTP control in either API:** the REST surface (49 endpoints) has no time-setting endpoint, and the Ethernet protocol has no clock command. The firmware changelog places NTP support at sw 8.4 — its configuration path is outside both documented APIs (front-panel menu / Blackmagic setup tool, unverified). Deck display TC tracked wall clock throughout testing, so internal clocks ran near-real-time regardless. For the chain, absolute TC values don't matter for inter-deck sync — slaves follow the master's feed.
+- **Unreproduced anomaly:** in the first chained-run attempt, `.153`/`.227` truncated to 1.9 s / 1.45 s of a 15 s command (both 1080p60 decks, large timelines); three subsequent runs recorded full duration with no truncation. `[OBSERVED — unreproduced; watch for it]`
+
+### Implementation note (Kevin, 2026-12-07)
+The controller must make the **TC master selectable**: whichever unit is designated master gets wired at the head of the TC chain and is configured `timecode input: internal`; every other chain participant is configured `external`. Units that cannot participate in the TC chain fall back to their **internal TC** (flagged in their capability profile; expect drift vs. the chain, offset-map as the contingency — see handoff §4 planning decisions).
+
+**Units without TC sync jacks (implementation idea, Kevin):** some HyperDeck recorders have no timecode input/output jacks — none on the current bench, so **untested** `[INFERENCE]`. On such units the timecode defaults to **clip-relative: `00:00:00:00` at clip start**. The controller can still work with them via offset math: at the moment it issues record-start to a non-chainable unit, it notes the current chain TC (from the master's feed or its own clock reference); the unit's clip-relative TC then maps to absolute TC as `absolute = recorded_chain_tc_at_start + (clip TC − 00:00:00:00)`, with care at clip boundaries/rollovers (a new clip restarts at `00:00:00:00`, so the offset must be re-anchored per clip, and `notify: clips`/polling can detect the boundary). This is the offset-map contingency made concrete; validate on real non-TC hardware when available.
+
+---
+
 ## Repro
 
 ```
@@ -175,4 +228,5 @@ node probes/record-test.js ethernet 30               # one timed 30 s record exp
 node probes/workflow-test.js ethernet 5 192.168.10.153 60   # full workflow, N iterations, fps
 node probes/position-sweep-eth.js 25000 25100 192.168.10.153 60   # Ethernet position sweep
 node probes/position-sweep.js 25000 25100 192.168.10.153 60       # REST position sweep
+node probes/fanout-record.js fanout 15                            # 4-unit TC liveness check + fan-out record + sync report (§11)
 ```
