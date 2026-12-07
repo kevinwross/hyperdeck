@@ -1,0 +1,569 @@
+asyncapi: 2.6.0
+info:
+  title: Notification websocket
+  version: 1.0.0
+  description: This API is to notify subscribers of the changes from the device over a websocket. The main message that users can use to communicate is the `requestMessage`. All messages that are returned to the user will be tagged with a type indicating the kind of message. The API is primarily used for retrieving properties of the device over a websocket when they change on the device. Users can subscribe to any property, and each time that property is changed, a JSON with that property will be returned, including the `deviceProperty` and `devicePropertyValue`.
+servers:
+  public:
+    url: /control/api/v1/event/websocket
+    protocol: ws
+channels:
+  /:
+    subscribe:
+      message:
+        oneOf:
+        - $ref: '#/components/messages/websocketOpenedMessage'
+        - $ref: '#/components/messages/responseMessage'
+        - $ref: '#/components/messages/eventMessage'
+    publish:
+      message:
+        oneOf:
+        - $ref: '#/components/messages/responseMessage'
+components:
+  messages:
+    requestMessage:
+      payload:
+        x-payloadName: Request Message
+        type: object
+        properties:
+          data:
+            $ref: '#/components/messages/actionRequest'
+          type:
+            type: string
+            enum:
+            - request
+          id:
+            description: Optional parameter that repeats the id in the output for tracking messages.
+            type: number
+        x-response:
+          oneOf:
+          - $ref: '#/components/messages/responseMessage'
+      x-payloadName: Request Message
+    websocketOpenedMessage:
+      payload:
+        x-payloadName: Websocket Opened Message
+        type: object
+        properties:
+          data:
+            type: object
+            properties:
+              action:
+                type: string
+                enum:
+                - websocketOpened
+          type:
+            type: string
+            enum:
+            - event
+    responseMessage:
+      payload:
+        x-payloadName: Response Message
+        type: object
+        properties:
+          data:
+            $ref: '#/components/schemas/actionData'
+          type:
+            type: string
+            enum:
+            - response
+          id:
+            description: Optional parameter that repeats the id in the output for tracking messages.
+            type: number
+        x-response:
+          oneOf:
+          - $ref: '#/components/schemas/actionData'
+    eventMessage:
+      payload:
+        x-payloadName: Event Message
+        type: object
+        properties:
+          data:
+            $ref: '#/components/schemas/eventData'
+          type:
+            type: string
+            enum:
+            - event
+        x-response:
+          oneOf:
+          - $ref: '#/components/schemas/actionData'
+    actionRequest:
+      x-payloadName: Action Request
+      payload:
+        type: object
+        properties:
+          action:
+            $ref: '#/components/schemas/action'
+          properties:
+            type: array
+            items:
+              $ref: '#/components/schemas/deviceProperty'
+          values:
+            type: object
+            properties:
+              anyOf:
+                $ref: '#/components/schemas/devicePropertyValue'
+  schemas:
+    requestData:
+      type: object
+      properties:
+        action:
+          $ref: '#/components/schemas/action'
+        properties:
+          type: array
+          items:
+            $ref: '#/components/schemas/deviceProperty'
+        values:
+          $ref: '#/components/schemas/devicePropertyValue'
+    actionData:
+      type: object
+      properties:
+        action:
+          $ref: '#/components/schemas/action'
+        properties:
+          type: array
+          items:
+            $ref: '#/components/schemas/deviceProperty'
+        values:
+          type: object
+          properties:
+            anyOf:
+              $ref: '#/components/schemas/devicePropertyValue'
+        success:
+          type: boolean
+    eventData:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - propertyValueChanged
+        property:
+          $ref: '#/components/schemas/deviceProperty'
+        value:
+          $ref: '#/components/schemas/devicePropertyValue'
+    action:
+      type: string
+      enum:
+      - subscribe
+      - unsubscribe
+      - listSubscriptions
+      - listProperties
+    deviceProperty:
+      type: string
+      description: Device property the user can subscribe to. The user can either choose a value from the predefined enum or provide a wildcard string.
+      enum:
+      - $ref: '#/components/schemas/mediaExternal/x-propertyName'
+      - $ref: '#/components/schemas/mediaExternalSelected/x-propertyName'
+      - $ref: '#/components/schemas/transports0InputVideoSource/x-propertyName'
+      - $ref: '#/components/schemas/transports0InputVideoFormat/x-propertyName'
+      - $ref: '#/components/schemas/timelines0DefaultVideoFormat/x-propertyName'
+      - $ref: '#/components/schemas/timelines0VideoFormat/x-propertyName'
+      - $ref: '#/components/schemas/mediaNASDiscovered/x-propertyName'
+      - $ref: '#/components/schemas/mediaNASBookmarks/x-propertyName'
+      - $ref: '#/components/schemas/Workingset/x-propertyName'
+      - $ref: '#/components/schemas/ActiveMedia/x-propertyName'
+      - $ref: '#/components/schemas/SystemResponse/x-propertyName'
+      - $ref: '#/components/schemas/CodecFormat/x-propertyName'
+      - $ref: '#/components/schemas/VideoFormat/x-propertyName'
+      - $ref: '#/components/schemas/Timeline/x-propertyName'
+      - $ref: '#/components/schemas/TransportResponse/x-propertyName'
+      - $ref: '#/components/schemas/Stop/x-propertyName'
+      - $ref: '#/components/schemas/Play/x-propertyName'
+      - $ref: '#/components/schemas/Playback/x-propertyName'
+      - $ref: '#/components/schemas/Record/x-propertyName'
+      - $ref: '#/components/schemas/Timecode/x-propertyName'
+      - $ref: '#/components/schemas/TimecodeSource/x-propertyName'
+      - $ref: '#/components/schemas/ClipIndex/x-propertyName'
+      pattern: .*
+    devicePropertyValue:
+      oneOf:
+      - $ref: '#/components/schemas/mediaExternal'
+      - $ref: '#/components/schemas/mediaExternalSelected'
+      - $ref: '#/components/schemas/transports0InputVideoSource'
+      - $ref: '#/components/schemas/transports0InputVideoFormat'
+      - $ref: '#/components/schemas/timelines0DefaultVideoFormat'
+      - $ref: '#/components/schemas/timelines0VideoFormat'
+      - $ref: '#/components/schemas/mediaNASDiscovered'
+      - $ref: '#/components/schemas/mediaNASBookmarks'
+      - $ref: '#/components/schemas/Workingset'
+      - $ref: '#/components/schemas/ActiveMedia'
+      - $ref: '#/components/schemas/SystemResponse'
+      - $ref: '#/components/schemas/CodecFormat'
+      - $ref: '#/components/schemas/VideoFormat'
+      - $ref: '#/components/schemas/Timeline'
+      - $ref: '#/components/schemas/TransportResponse'
+      - $ref: '#/components/schemas/Stop'
+      - $ref: '#/components/schemas/Play'
+      - $ref: '#/components/schemas/Playback'
+      - $ref: '#/components/schemas/Record'
+      - $ref: '#/components/schemas/Timecode'
+      - $ref: '#/components/schemas/TimecodeSource'
+      - $ref: '#/components/schemas/ClipIndex'
+      type: object
+      description: Value of the property.
+    mediaExternal:
+      x-propertyName: /media/external
+      allOf:
+      - $ref: '#/components/schemas/ExternalMediaDevice'
+    mediaExternalSelected:
+      x-propertyName: /media/external/selected
+      allOf:
+      - $ref: '#/components/schemas/GetSelectedExternalMediaDevice'
+    transports0InputVideoSource:
+      x-propertyName: /transports/0/inputVideoSource
+      allOf:
+      - $ref: '#/components/schemas/GetInputVideoSource'
+    transports0InputVideoFormat:
+      x-propertyName: /transports/0/inputVideoFormat
+      allOf:
+      - $ref: '#/components/schemas/GetInputVideoFormat'
+    timelines0VideoFormat:
+      x-propertyName: /timelines/0/videoFormat
+      allOf:
+      - $ref: '#/components/schemas/GetTimelineVideoFormat'
+    timelines0DefaultVideoFormat:
+      x-propertyName: /timelines/0/defaultVideoFormat
+      allOf:
+      - $ref: '#/components/schemas/GetTimelineVideoFormat'
+    mediaNASDiscovered:
+      x-propertyName: /media/nas/discovered
+      allOf:
+      - $ref: '#/components/schemas/DiscoveredNASHost'
+    mediaNASBookmarks:
+      x-propertyName: /media/nas/bookmarks
+      allOf:
+      - $ref: '#/components/schemas/BookmarkedNASHosts'
+    GetInputVideoSource:
+      type: object
+      required:
+      - inputVideoSource
+      properties:
+        inputVideoSource:
+          $ref: '#/components/schemas/InputVideoSource'
+    InputVideoSource:
+      type: string
+      description: Source of video input, use GET /transports/0/supportedInputVideoSources to obtain currently supported options.
+      example: SDI
+      enum:
+      - SDI
+      - HDMI
+      - Component
+      - Composite
+    GetInputVideoFormat:
+      type: object
+      required:
+      - inputVideoFormat
+      properties:
+        inputVideoFormat:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/VideoFormat'
+    GetTimelineVideoFormat:
+      type: object
+      required:
+      - videoFormat
+      properties:
+        videoFormat:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/VideoFormat'
+    GetSelectedExternalMediaDevice:
+      type: object
+      nullable: true
+      properties:
+        deviceName:
+          $ref: '#/components/schemas/DeviceName'
+    GetExternalMediaDevices:
+      type: object
+      required:
+      - devices
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExternalMediaDevice'
+    ExternalMediaDevice:
+      $ref: '#/components/schemas/MediaDevice'
+    MediaDevice:
+      type: object
+      required:
+      - deviceName
+      properties:
+        volume:
+          type: string
+          description: Volume name.
+          example: My disk
+        deviceName:
+          type: string
+          description: Internal device name of this media device.
+          example: sd1
+        remainingRecordTime:
+          type: integer
+          description: Remaining record time on media device in seconds.
+          example: 5124087
+        totalSpace:
+          type: integer
+          description: Total space on media device in bytes.
+          example: 9817071702016
+        remainingSpace:
+          type: integer
+          description: Remaining space on media device in bytes.
+          example: 7817071702016
+        clipCount:
+          type: integer
+          description: Number of clips currently on the device.
+          example: 12
+    DiscoveredNASHosts:
+      type: object
+      properties:
+        hosts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoveredNASHost'
+    DiscoveredNASHost:
+      type: object
+      properties:
+        hostName:
+          type: string
+          description: Hostname of external network drive
+          example: Blackmagic-Cloud-Store.local
+        friendlyName:
+          type: string
+          description: Name of external network drive
+          example: Blackmagic Cloud Store
+        ip:
+          type: string
+          description: IP Address of external network drive
+          example: 192.168.0.24
+    BookmarkedNASHosts:
+      type: object
+      properties:
+        bookmarks:
+          type: array
+          items:
+            $ref: '#/components/schemas/BookmarkedNASHost'
+    BookmarkedNASHost:
+      type: object
+      properties:
+        url:
+          type: string
+          description: URL associated with bookmark
+          example: smb://Blackmagic-Cloud-Store.local/Clips
+    VideoFormat:
+      type: object
+      nullable: true
+      x-propertyName: /system/videoFormat
+      description: Currently selected video format.
+      properties:
+        frameRate:
+          type: string
+          $ref: '#/components/schemas/FrameRate'
+          description: Frame rate.
+          example: '30'
+        height:
+          type: number
+          description: Height dimension of video format.
+          example: 1920
+        width:
+          type: number
+          description: Width dimension of video format.
+          example: 1080
+        interlaced:
+          type: boolean
+          description: Is the display format interlaced?.
+          example: false
+        name:
+          description: Video format serialised as a string.
+          example: 1920x1080p29.97
+          type: string
+    DeviceName:
+      type: string
+      description: Internal device name of this media device
+      example: sd1
+    Workingset:
+      type: object
+      x-propertyName: /media/workingset
+      properties:
+        size:
+          type: integer
+          description: The fixed size of this device's working set.
+          example: 1
+        workingset:
+          type: array
+          description: Array of devices within the working set. null if no device is present within the given working set slot.
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/MediaDevice'
+            - type: 'null'
+    ActiveMedia:
+      type: object
+      nullable: true
+      x-propertyName: /media/active
+      properties:
+        workingsetIndex:
+          type: integer
+          description: Working set index of the active media device.
+        deviceName:
+          type: string
+          description: Internal device name of this media device.
+    SystemResponse:
+      type: object
+      x-propertyName: /system
+      properties:
+        codecFormat:
+          $ref: '#/components/schemas/CodecFormat'
+        videoFormat:
+          $ref: '#/components/schemas/VideoFormat'
+    CodecFormat:
+      type: object
+      x-propertyName: /system/codecFormat
+      description: Codec format configuration.
+      properties:
+        codec:
+          type: string
+          description: Codec format serialised as a string.
+          example: ProRes:HQ
+        container:
+          type: string
+          description: Multimedia container format.
+          example: MOV
+    FrameRate:
+      type: string
+      enum:
+      - '23.98'
+      - '24.00'
+      - '24'
+      - '25.00'
+      - '25'
+      - '29.97'
+      - '30.00'
+      - '30'
+      - '47.95'
+      - '48.00'
+      - '48'
+      - '50.00'
+      - '50'
+      - '59.94'
+      - '60.00'
+      - '60'
+      - '119.88'
+      - '120.00'
+      - '120'
+    Timeline:
+      type: object
+      x-propertyName: /timelines/0
+      properties:
+        clips:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimelineClip'
+    TimelineClip:
+      type: object
+      description: Timeline clip.
+      required:
+      - clipUniqueId
+      properties:
+        clipUniqueId:
+          type: integer
+          description: Unique identifier used to identify this media clip. If the same media clip is added to the timeline multiple times, each timeline clip has the same clipUniqueId
+          example: 1
+        frameCount:
+          type: integer
+          description: Duration of timeline clip in frames, the number of frames in this clip on the timeline.
+          example: 90000
+        durationTimecode:
+          type: string
+          example: 00:05:03:22
+          description: Duration of the timeline clip in timecode format serialised as string. This will differ to durationTimecode reported in /clips for this clipUniqueId if clipIn or frameCount was specified when adding this clip to the timeline.
+        clipIn:
+          type: string
+          description: In frame offset for the clip on the timeline, where 0 is the first frame of the on-disk clip.
+          example: 20
+        inTimecode:
+          type: string
+          description: Clip timecode of the first frame of this timeline clip serialised as string (clip startTimecode + clipIn frames).
+          example: 00:00:03:22
+        timelineIn:
+          type: string
+          description: Timeline position of the first frame of this clip, where 0 is the first frame of the timeline.
+          example: 10
+        timelineInTimecode:
+          type: string
+          description: Timeline timecode of the first frame of this timeline clip serialised as string.
+          example: 00:00:00:10
+    TransportResponse:
+      type: object
+      x-propertyName: /transports/0
+      properties:
+        mode:
+          type: string
+          description: Transport mode.
+          enum:
+          - InputPreview
+          - InputRecord
+          - Output
+    Stop:
+      type: boolean
+      x-propertyName: /transports/0/stop
+      description: true when transport mode is InputPreview or when in Output mode and speed is 0.
+    Play:
+      type: boolean
+      x-propertyName: /transports/0/play
+      description: True when transport is in Output mode and speed is non-zero.
+    Playback:
+      type: object
+      x-propertyName: /transports/0/playback
+      properties:
+        type:
+          type: string
+          enum:
+          - Play
+          - Jog
+          - Shuttle
+          - Var
+        loop:
+          description: When true playback loops from the end of the timeline to the beginning of the timeline.
+          type: boolean
+        singleClip:
+          description: When true playback loops from the end of the current clip to the beginning of the current clip.
+          type: boolean
+        speed:
+          description: Playback speed, 1.0 for normal forward playback
+          type: number
+        position:
+          type: integer
+          description: Playback position on the timeline in units of video frames.
+    Record:
+      type: object
+      x-propertyName: /transports/0/record
+      properties:
+        recording:
+          description: Is transport in Input Record mode.
+          type: boolean
+    Timecode:
+      type: object
+      x-propertyName: /transports/0/timecode
+      properties:
+        display:
+          type: string
+          description: The display timecode serialised as a string.
+        timeline:
+          type: string
+          description: The timeline timecode serialised as a string.
+    TimecodeSource:
+      type: object
+      x-propertyName: /transports/0/timecode/source
+      properties:
+        timecode:
+          type: string
+          enum:
+          - Timeline
+          - Clip
+    ClipIndex:
+      type: object
+      x-propertyName: /transports/0/clipIndex
+      properties:
+        clipIndex:
+          nullable: true
+          type: number
+          description: The 0-based index of the clip being played on the timeline.  null when there is no timeline or an empty timeline.
