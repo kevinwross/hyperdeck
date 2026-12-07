@@ -1,162 +1,150 @@
-# HyperDeck Multi-Deck Control — Project Handoff
+# HyperDeck Multi-Deck Control — Project Handoff (v2)
 
-**Written:** 2026-12-06 · **Status:** research complete, implementation not started · **Handoff from:** an abandoned DSH session
-
-You are taking over a project to design (and later build) a controller that operates a rack of 4–8 Blackmagic Design HyperDeck recorders: start/stop recording on all decks with one command, and play back synchronized footage by timecode. Read this file first, then read `bmd-hyperdeck.md` (the full protocol reference distilled from both official manuals). Everything below is verified unless marked otherwise.
+**Written:** 2026-12-06 (evening, America/Los_Angeles) · **Replaces:** the original handoff of the same name (preserved in git history, commit `d60f4fb`)
+**Status:** research + empirical validation complete · **implementation not started** · **For:** a fresh session on a different machine
 
 ---
 
-## 1. Mission (the user's exact requirements)
+## 0. Orientation — first 15 minutes on the new machine
 
-1. **Record-all:** one command starts recording on 4–8 decks (4–8 channels).
+1. **Clone the project** (everything you need is here; this file is the map):
+   ```
+   git clone https://github.com/kevinwross/hyperdeck.git
+   ```
+   Repo owner: `kevinwross` (Kevin). Pushes from a sandboxed agent environment may need credential-manager approval; from a normal terminal `git push` just works.
+2. **Read in this order:** this file → `docs/empirical-findings.md` (the verified model — the single most valuable doc) → `bmd-hyperdeck.md` (protocol reference; at minimum §2 connection semantics, §6 commands, §11 gotos/play, §13 transport info, §32–33).
+3. **Verify the test deck is reachable from this machine** (`192.168.10.153`), then run the read-only probe: `node probes/probe.js 192.168.10.153`. Requirements: Node.js (developed on v26; anything modern works — probes are dependency-free) and git.
+4. If the deck is unreachable from the new machine, ask the user before assuming anything — all empirical results below were measured on that LAN.
+
+## 1. Mission (the user's requirements, unchanged)
+
+A controller for a rack of **4–8 Blackmagic HyperDeck** recorders:
+
+1. **Record-all:** one command starts recording on all decks.
 2. **Stop-all:** one command stops them all.
 3. **Seek:** one command sets each deck's playback position to a timecode.
-4. **Play-at-TC:** one command starts playback at a specific timecode, synchronized across decks.
+4. **Play-at-TC:** one command starts playback at a timecode, synchronized across decks.
 
-The user asked for a **plan first, no implementation yet**. The design phase is done (see §5); the next step is agreeing on the timecode architecture and then prototyping on one deck.
+The real-world cadence (user's words): the production workflow is roughly **record → stop → rewind last clip → jog through footage → find a starting point → play back → stop, about every 3 minutes**. The full workflow was exercised end-to-end on the test bench on both control planes (see `docs/workflow-test-results.md`).
 
-## 2. What is already done
+## 2. Current status
 
-- Both Blackmagic developer manuals were downloaded, rendered page-by-page, and read in full:
-  - `HyperDeck Ethernet Protocol` (25 pages, December 2024)
-  - `REST API for HyperDeck` (47 pages, December 2024)
-  - Copies: `docs/HyperDeckEthernetProtocol.pdf`, `docs/RESTAPIForHyperDeck.pdf`
-- The complete distilled reference is **`bmd-hyperdeck.md`** (32 sections: connection semantics, every command/endpoint, response codes, notifications, sync notes, and an empirical probe section §32).
-- A **live deck was probed read-only** at `192.168.10.153` (details in §4). Both control planes were exercised: the Ethernet text protocol on 9993 and the REST API on port 80 under `/control/api/v1` (the base path the manual omits; discovered from Blackmagic's RESTControlDemo sample).
-- A **side project** was completed: the `pdf-reader` DSH tool (see §10) — not required for the HyperDeck work, but the outcome of reading the manuals.
-- **No controller code exists yet.** No files have been written beyond the reference doc, probe scripts, and docs in this folder.
+**Done:**
+- Both official Blackmagic manuals read in full; distilled into `bmd-hyperdeck.md` (33 sections).
+- The test-bench unit was probed read-only and then exercised extensively (user granted exclusive test-bench use; it will join the production rack later):
+  - **Timed recordings:** 6 valid 30 s datapoints across both planes (plus 2 discarded artifacts of a harness bug, documented).
+  - **Full workflow test:** 5 iterations per plane (record 30 s → rewind → timed 3x jog fwd ~24 s → jog back 3 s → jog fwd 27 frames → play 12 s → stop), zero failures after harness fixes.
+  - **Positioning model:** two 101-point sweeps (frames 25000–25100 crossing a clip boundary, and 1000–1100 within one clip). The second sweep was **predicted from the model before running and matched 202/202** — the model is verified, not just observed.
+- Test harnesses built (`probes/`), results documented (`docs/empirical-findings.md` = the recall layer; `docs/record-test-results.md`, `docs/workflow-test-results.md` = raw logs).
+- Git repo initialized and pushed to GitHub (see §0).
 
-## 3. Protocol facts that drive the design (condensed)
+**Not done:**
+- **No controller code exists.** That is the next phase (§6).
+- Phase 0 (timecode/reference architecture for the production rack) is still an open decision with the user (§6.2).
+- The rest of the fleet is unprobed (models/firmware unknown).
 
-Full detail in `bmd-hyperdeck.md`; these are the load-bearing ones:
-
-**Ethernet protocol (TCP 9993)** — the mature control plane:
-- On connect the deck sends a `500 connection info:` preamble (`protocol version`, `model`) **before accepting commands** — read it first.
-- Limited concurrent clients; excess clients get `120 connection failed`. Hold one persistent socket per deck.
-- Line-oriented text. Timecodes are **non-drop-frame `HH:MM:SS:FF`**.
-- **`goto: timecode: <TC>`** seeks within the timeline (only one parameter pair per goto).
-- **`play: timecode: <TC>`** starts playback from a timecode in a single command (or `goto` then `play`).
-- `playrange set: in: <TC> out: <TC>` bounds playback; `playrange clear` resets.
-- `transport info` returns state incl. **`reference locked: {true/false}`** and the current `timecode`.
-- `notify: transport/slot/remote/configuration/timeline position/...: true` enables async 5xx pushes (all **off by default**).
-- `watchdog: period: <s>` — the deck drops silent clients; **period ≤ 0 disables the watchdog**.
-- `remote: enable: true` required for remote control; `remote: override: true` is per-connection only.
-- Multi-line `authenticate:` exists (username/password) — only needed if the deck is password-protected (it wasn't on the probed deck).
-- `commands` returns an XML capability list per deck — **use it for firmware feature detection** instead of assuming.
-- Configuration levers for sync: `configuration: timecode input: {external/embedded/...}`, `timecode output:`, `timecode preference: {dropframe/nondropframe}`, `reference source: {auto/input/external}`, `genlock input resync:`, and **`record trigger: {none/recordbit/timecoderun}`** (record can be triggered by record bit or timecode run).
-- `215 uptime:` and `219 playrange info:` responses exist live (not in the manual's tables).
-
-**REST API (HTTP port 80)** — newer, JSON:
-- Base path is **`/control/api/v1`** (e.g. `http://<ip>/control/api/v1/system/product`). The bare documented paths 404.
-- `PUT /transports/0/playback` with **`position` in video frames** (frame-accurate seek); `GET /transports/0/timecode` returns `display` and `timeline` strings.
-- Notification websocket at `ws://<ip>/control/api/v1/event/websocket` (subscribe → `propertyValueChanged` events).
-- REST appeared in HyperDeck software **8.4 (12 Apr 2024)**; the probed deck runs 8.5.2.
-
-**Hardware sync (from Blackmagic's multicam docs):** stack the decks; one master deck generates timecode + video reference and loops them to all slaves (TC + ref loop-through), so recorded clips are frame-aligned even if software `record` commands land at slightly different instants. Plus/Pro models have loopable remote outputs for one-button physical record start.
-
-## 4. The live deck (read-only probe, 2026-12-05)
+## 3. The test-bench unit (your fixture)
 
 | Fact | Value |
 |---|---|
-| Address | `192.168.10.153` |
-| Model | HyperDeck Studio HD Mini |
-| Name / unique id | "Wide Recorder" / `7c2e0d19cc1b` |
-| Software / protocol | **8.5.2** / protocol version 1.18 |
-| Slots | 3; slot 1 (`sd1`, volume `UNTITLED`) mounted, 236.7 GB free of 255.9 GB |
-| Media | 16 clips: 15× "Playoff Match N.mp4" (1080p60, ~3:15, H.264) + `HyperDeck_0001.mp4` (1080p30, 1:20) |
-| Transport | `preview` / stopped, timeline has 1 clip |
-| Timecode | display `00:00:00:00`, timeline `00:00:01:19` |
-| Config | timecode input **external**, output clip, record trigger none, reference source auto, genlock resync false, remote **enabled**, notify **all off** |
-| Sync state | **`reference locked: false`** — no external TC/ref locked at probe time |
-| Ports | 21 (FTP, `220 Hello, Blackmagic FTP Server`), 80 (HTTP/REST), 443 (**open but TLS dead**), 9993 (protocol), 5357 (Werkzeug HTTP, 404s); 22/23/8080 closed — **no SSH** |
+| Address | `192.168.10.153` (verify reachability from the new machine) |
+| Model / name / id | HyperDeck Studio HD Mini · "Wide Recorder" · `7c2e0d19cc1b` |
+| Software / protocol | **8.5.2** / Ethernet protocol 1.18 / REST 1.0.0 |
+| Media | sd1 mounted (`UNTITLED`), ~235 GB free of 255.9 GB; 32 `testbench_*.mp4` clips from our tests + 16 pre-existing clips |
+| Timeline state | auto-rebuilt to 34 clips (1080p30 family), ends at frame ~29284; transport idle in preview |
+| Config | timecode input **external** (nothing locked: `reference locked: false`), timecode output clip, record prefix **`testbench`**, record trigger none, reference source auto, remote **enabled**, notify channels **all off**, file format H.264Medium, NDF |
+| Input | SDI, 1080p30 present — **but the bench SDI source proved intermittent** (a ~10 min outage on 2026-12-06 made the deck answer `110 no input`). Guard recordings with a signal check; if recordings suddenly fail, check the source before blaming code. |
 
-Operational note: the deck shows uptime resets and sports-match clips — it appears to be **in production use**. Treat it as live equipment: no record/play/stop on it without the owner's explicit permission.
+More units will become available later; treat this one as the experimental fixture and re-probe every new unit before assuming behavior (per-firmware differences are a standing risk).
 
-Caveat: this is one deck and one model. The fleet's models/firmware are unknown; run the probe loop against each before assuming behavior.
+## 4. Load-bearing verified facts (full detail + evidence in `docs/empirical-findings.md`)
 
-## 5. Proposed architecture (the plan that was delivered)
+All sw-8.5.2-specific; re-validate on other firmware/models.
 
-- **Phase 0 — Timecode architecture (the only hard decision).** Pick a single TC source for the rack: chained master deck (TC + reference loop-through) or external LTC/genlock into all decks. Configure every deck identically: `timecode input`, `timecode preference` (one DF/NDF policy family-wide), same firmware. Without this, "play at timecode X" means different things on different decks.
-- **Phase 1 — Controller service.** Small daemon (Python or Node; both fine): one persistent connection per deck to 9993; read `500 connection info:`; keep the watchdog alive; reconnect and re-sync on drop; expose `record-all`, `stop-all`, `seek <TC>`, `play-at <TC>`; **fan out in parallel, then verify** via `transport info` / notifications and only report success when all decks agree. REST websocket is an alternative verification channel.
-- **Phase 2 — Playback sync semantics.** `seek` = `goto: timecode:` verified. `play-at` = `goto: timecode:` (+ optional `play`) or single-command `play: timecode: <TC>`. Be honest about limits: playback **start instant** jitters by command latency across decks; there is no hardware play trigger. Mitigations: (a) recorded files are TC-aligned regardless, so post-production sync is exact; (b) pre-arm each deck with `playrange` in-point at the target TC so a late `play` still starts at the right frame.
-- **Phase 3 — Hardware complement.** If Plus/Pro models: loop remote outputs for a frame-exact record trigger; use TC/reference chaining as the sync backbone; software orchestrates around the hardware trigger.
-- **Phase 4 — Media egress.** FTP (port 21) for pulling clips; `disk list` / `slot info` to enumerate.
+**Positioning — the two planes are fundamentally different (VERIFIED, 202 sweep points):**
+- **Ethernet `goto: timeline: N` / `jog: timecode: ±TC` = frame-exact** (delta 0; verified 202/202). This is the precision tool.
+- **REST `PUT /transports/0/playback {position}` = keyframe-quantized:** lands on the **nearest keyframe** of the containing clip's grid (`clip_start + 30·k`; GOP = 30 frames = 1 s at 1080p30 H.264Medium), **exact ties round down**, error ≤ ±15 frames mid-clip but **worse near clip tails** (−17 observed). No cross-clip snapping. Grid phase resets at clip boundaries. Predictable in advance (clip_start from `/timelines/0`), but **readback is the source of truth**.
+- REST `timecode` always reflects the landed position. Ethernet `transport info`'s `timecode` field is **clip-relative** (= position − clip_start − 1) — use the **`timeline`** field for position on Ethernet.
+- A consistent **~1-frame representational offset** exists between the planes' coordinates; readback-and-trim deltas cancel it.
+- Controller pattern proven: coarse REST move → readback → Ethernet `jog: timecode` trim to exact frame. Or just use Ethernet.
 
-## 6. Open questions (must be settled with the user)
+**Recording:**
+- **A record ack is not "rolling."** Ethernet `record`→`200 ok` and REST `POST /record`→204 precede actual roll by **0.1–5.1 s**. Poll `status: record` / `recording: true` before timing anything. Stop is accurate on both planes.
+- **No SDI signal → deck refuses:** Ethernet `110 no input` + `input video format: none`.
+- ~40 MB / 30 s ≈ **10.7 Mbps** (H.264Medium 1080p30). Prefix `testbench` → auto-numbered `testbench_0001.mp4`…; timeline auto-rebuilds after recording with all compatible clips, newest appended last.
 
-1. **Models in the rack** — HD Mini / Studio HD Plus / 4K Pro / Extremes? Determines remote-output loop and 4K/8K formats.
-2. **Timecode source** — chained master deck vs external LTC/genlock box.
-3. **Required sync tightness for playback** — is frame-aligned *recording* enough (post-synced), or must live multi-deck playback start frame-exactly? The latter is the hardest requirement and may need hardware help.
-4. **Controller language/host** — no preference recorded; Python is the natural default.
-5. **Is the 192.168.10.153 deck the target or just a test unit?** It is in production use.
+**Transport control:**
+- **Timed "3x" jog is not distance-accurate on either plane** (measured 2.9–3.3× in good runs; 4.7–12× bursts in bad ones; per-second deltas oscillate). Never trust timed jogs for distance — verify-and-correct or use frame-exact primitives.
+- Playback runs off the timeline end when the start point is near the end (artifact of short test clips; expected with production-length clips).
 
-## 7. Recommended next actions (in order)
+**Ethernet protocol discipline:**
+- Read the `500 connection info:` preamble before commands; line-oriented CR LF.
+- **Connection limit** — hold one persistent socket per deck; excess clients get `120 connection failed`.
+- **Watchdog:** the deck drops clients silent for ≥ `period` seconds — we observed a dropped socket **losing a `stop` command and leaving a recording running**. Send `watchdog: period: 0` on connect (verified `200 ok`) or keepalive < period. **After any reconnect, re-read state.**
+- `remote` must be enabled (else `111`); extra live codes: `215 uptime`, `219 playrange info`, `110 no input`, `102 invalid value`.
 
-1. Read `bmd-hyperdeck.md` (at minimum §2, §6, §11, §32).
-2. Probe the actual fleet read-only (adapt `probes/probe.js`): capture model, firmware, config, `reference locked`, ports for every deck.
-3. Decide Phase 0 with the user; write down the config baseline as an acceptance checklist.
-4. Build the controller skeleton with a **dry-run mode**: connection pool, preamble handling, watchdog keeper, fan-out, verification. Run dry-run against the live deck first (read-only commands only).
-5. With the owner present, validate `goto: timecode:` + `play` semantics on one deck (expect minor per-firmware differences).
-6. Measure playback start jitter across two decks; try the `playrange` pre-arm mitigation.
-7. Only then consider the hardware remote-loop path and FTP egress.
+**REST discipline:**
+- Base path **`/control/api/v1`** (bare paths 404). Port 80 only — **443 accepts TCP but TLS never completes** (dead on this firmware; HTTPS not required on the private network).
+- **Always send `Content-Length` on writes.** Node's default chunked encoding **hangs the deck's single-threaded Werkzeug server and blocks all subsequent requests** until it drains (verified).
+- Writes return empty 204 bodies → **verify with GET**. Fresh connections (`Connection: close`) dodge stale-socket hangs. No request storms (single-threaded server).
+- Notification websocket: `ws://…/control/api/v1/event/websocket`; client messages use `type: "request"` (NOT `"subscribe"` — the deck rejects that); schema served by the deck at `/control/HyperDeckWSControl.yaml` (copy in `docs/`).
 
-## 8. Cautions
+**Timecode:** NDF `HH:MM:SS:FF` only; frames field range depends on rate (0–29 @30, 0–59 @60). `frames = (HH·3600+MM·60+SS)·fps + FF`. `display timecode` vs `timecode` can diverge in some deck modes (identical on this bench).
 
-- **Do not** issue record/stop/play on live decks without explicit permission — the probed unit is in production.
-- **Do not** assume the REST API on 443: on the probed deck 443 accepts TCP but never completes TLS (tested with plain IP and fake SNI); use port 80 with the `/control/api/v1` prefix. 8.4+ is required for REST at all.
-- **Do not** hardcode command support by firmware version — use the `commands` XML response per deck.
-- **Do not** assume drop-frame: protocol timecodes are NDF `HH:MM:SS:FF`.
-- Keep one persistent connection per deck; do not connect/disconnect per command (connection cap + `120 connection failed`).
-- Notifications are off by default; enable only what you need and consume the 5xx pushes or poll `transport info`.
-- If a deck's `remote` state is disabled, commands return `111 remote control disabled` — check `remote` first.
+## 5. Harnesses (`probes/`, all dependency-free Node)
 
-## 9. Environment / how to run things
+```
+node probes/probe.js 192.168.10.153            # read-only: ports, FTP banner, Ethernet queries, REST sanity
+node probes/probe2.js 192.168.10.153           # REST /control/api/v1 GETs + websocket handshake/subscribe
+node probes/record-test.js <ethernet|rest> 30  # one timed record experiment with verification
+node probes/workflow-test.js <ethernet|rest> 5 # full workflow, N iterations, JSON per iteration + SUMMARY
+node probes/position-sweep-eth.js 1000 1100    # Ethernet position sweep (goto + transport info)
+node probes/position-sweep.js 1000 1100        # REST position sweep (PUT + readback + timecode)
+```
+`probes/test-pdf-reader.mjs` is legacy (harness for a side-project DSH tool, absolute paths to the old workspace) — ignore it.
 
-- Project folder: `C:\Users\kevin\repos\hyperdeck`; reference doc `bmd-hyperdeck.md`; PDFs in `docs/`; probe scripts in `probes/`.
-- Node.js v26 is available on this machine; `node probes/probe.js 192.168.10.153` runs the full read-only probe (ports → Ethernet queries → REST probes).
-- `node probes/probe2.js 192.168.10.153` exercises REST `/control/api/v1` and the websocket handshake.
-- Quick PowerShell read-only snippet:
-  ```powershell
-  $c = New-Object Net.Sockets.TcpClient('192.168.10.153', 9993)
-  $s = $c.GetStream(); Start-Sleep -Milliseconds 600
-  $b = New-Object byte[] 8192
-  $n = $s.Read($b,0,8192); [Text.Encoding]::ASCII.GetString($b,0,$n)   # preamble
-  $cmd = [Text.Encoding]::ASCII.GetBytes("device info`n")
-  $s.Write($cmd,0,$cmd.Length); Start-Sleep -Milliseconds 600
-  $n = $s.Read($b,0,8192); [Text.Encoding]::ASCII.GetString($b,0,$n)   # 204 device info
-  $c.Close()
-  ```
-- REST: `Invoke-RestMethod http://192.168.10.153/control/api/v1/system/product` (verify reachability before building on it).
-- `probes/test-pdf-reader.mjs` is a harness for the pdf-reader tool (paths inside are absolute to the old workspace — adjust or ignore).
+Known harness lessons baked into the scripts (keep them if you extend): quiet-period Ethernet reader (fixed sleeps lose responses), watchdog-off on connect, record-signal guard + ack checks, stop verification with retries, REST Content-Length + retries, iteration failures skip-and-continue (never abort the run), clip-diff via `/clips` snapshot before/after.
 
-## 10. Side project delivered: dsh-pdf-reader
+## 6. Recommended next actions (in order)
 
-- Location: `C:\Users\kevin\repos\dshtools\dsh-pdf-reader\` — a dependency-free DSH tool bundle (`@local/dsh-tool-pdf-reader`) that extracts PDF text page-by-page using only Node built-ins.
-- Installed into the `web` DSH profile via `link:` spec; tool name `pdf-reader`, params `{input, pages?}`.
-- Validated on both manuals: 25/25 and 47/47 pages in ~25–30 ms, correct text.
-- The dshtools repo (its README/INSTALL.md) was updated; **changes are uncommitted** at handoff time. `install.ps1` auto-discovers any folder whose package.json declares `dsh.bundle`, so no script edits were needed.
-- Related lesson: an earlier session died with HTTP 400 "43 image placeholders but 42 image inputs" after rendering many PDF pages as images. Prefer `pdf-reader` text extraction over render-to-image in this project; if rendering images, keep the count modest.
+1. **On the new machine:** clone, run `probes/probe.js` against the deck, confirm the environment (Node version, reachability). Note: the old machine's sandbox had quirks (broken schannel HTTPS → git needed `http.sslBackend=openssl`; credential manager needed escalated approval to push; PowerShell child-output piping denied). Those were *that* sandbox's artifacts — the new machine may differ; don't chase them unless you hit them.
+2. **Phase 0 with the user (the only hard decision):** timecode/reference architecture for the rack — chained master deck (TC + reference loop-through) vs external LTC/genlock; identical config + firmware fleet-wide; one DF/NDF policy. Bench has no sync source, so this is untestable until fleet hardware exists.
+3. **Fleet probe (read-only)** as units become available: adapt `probe.js`; capture model, firmware, config, `reference locked`, ports per deck. Never hardcode command support by firmware version — use the `commands` XML response.
+4. **Phase 1 — controller skeleton** (the actual build): small daemon (Python or Node; no preference recorded — Node keeps the probes reusable). Requirements now firm from the experiments: connection pool with one persistent socket per deck; preamble handling; watchdog management; reconnect→re-read-state; record-start verification (never time from acks); input-signal guard; **Ethernet for control + precise positioning; REST/websocket for status/verification/events**; verify-after-every-write; **dry-run mode first**, exercised against the bench unit read-only.
+5. **On-hardware validation with the owner present:** `goto: timecode:` + `play` semantics per firmware; measure playback start jitter across two decks; try the `playrange` pre-arm mitigation (bounds playback to a TC in-point so a late `play` still starts at the right frame).
+6. **Later:** hardware remote-output looping for frame-exact record trigger (Plus/Pro models only), FTP egress (port 21) for pulling clips, `disk list`/`slot info` enumeration.
 
-## 11. Artifact inventory
+## 7. Cautions
+
+- The bench unit is a dedicated test fixture (user's words: exclusive use until the project is done) — but still be gentle, and get explicit OK before anything unusual (format, config changes beyond the record prefix, reboot).
+- Do not assume drop-frame; protocol TCs are NDF.
+- Do not connect/disconnect per command (connection cap).
+- Notifications are off by default; enable only what you need and consume the pushes or poll.
+- Everything in §4 is firmware 8.5.2 / HD Mini specific — re-validate per unit.
+- The old handoff's note about the deck being "in production use" is **superseded**: it is a test bench unit now, slated to join the production rack.
+
+## 8. Side notes
+
+- **Side project (not part of this repo):** `dsh-pdf-reader` — a dependency-free DSH tool bundle at `C:\Users\kevin\repos\dshtools\dsh-pdf-reader\` on the *old* machine, used to read the manuals. Not needed for HyperDeck work; if the new machine lacks it, nothing here breaks (PDFs are in `docs/` and can be read with any PDF tool).
+- **User/identity:** Kevin (`kevinwross`, kevinro@live.com). Communication style: direct, technical, incremental — he prefers being asked when a genuine decision point arises, and told when something contradicts expectations.
+- **Git:** `origin` = `https://github.com/kevinwross/hyperdeck.git`, branch `main`. Commit history starts at `d60f4fb` (initial import); this handoff update will be the second commit.
+
+## 9. Artifact inventory
 
 | Path | What it is |
 |---|---|
-| `bmd-hyperdeck.md` | Full protocol reference (32 sections, both manuals + live probe) — **required reading** |
-| `docs/HyperDeckEthernetProtocol.pdf` | Official Ethernet protocol manual (25 pp., Dec 2024) |
-| `docs/RESTAPIForHyperDeck.pdf` | Official REST API manual (47 pp., Dec 2024) |
-| `probes/probe.js` | Read-only probe: port scan, FTP banner, 9993 queries, REST bare-path probes |
-| `probes/probe2.js` | REST `/control/api/v1` GETs + websocket handshake probe |
-| `probes/test-pdf-reader.mjs` | Offline test harness for the pdf-reader tool |
-| `C:\Users\kevin\repos\dshtools\dsh-pdf-reader\` | The pdf-reader DSH bundle (index.js, package.json, cordis.patch.yml, locale, icon) |
-
-## 12. Appendix — the four operations mapped to both protocols
-
-| Operation | Ethernet (9993) | REST (HTTP 80, `/control/api/v1`) |
-|---|---|---|
-| Record all | fan-out `record` (or `configuration: record trigger: recordbit/timecoderun` + hardware trigger) | fan-out `POST /transports/0/record` |
-| Stop all | fan-out `stop` | fan-out `POST /transports/0/stop` |
-| Seek by TC | `goto: timecode: HH:MM:SS:FF` (NDF) | `PUT /transports/0/playback` with `position` in frames |
-| Play at TC | `play: timecode: <TC>` (or `goto` + `play`) | `PUT /transports/0/playback` (position) then `POST /transports/0/play` |
-| Verify | `transport info` (`208`, incl. `reference locked`), `notify:`/5xx pushes | `GET /transports/0*`, websocket `propertyValueChanged` |
-
-Winning combination for the design as it stands: **Ethernet protocol for the control plane** (mature, complete, verified live) with **hardware TC/reference chaining for sync**, and REST/websocket as an optional status/event layer once firmware ≥ 8.4 is guaranteed fleet-wide.
+| `handoff.md` | this file — orientation + status + next steps |
+| `bmd-hyperdeck.md` | protocol reference distilled from both manuals (33 sections) — **required reading** |
+| `docs/empirical-findings.md` | **the verified model** — positioning, recording, protocol quirks, controller rules, open questions — **read second** |
+| `docs/record-test-results.md` | raw log: timed-record experiments (Ethernet vs REST) |
+| `docs/workflow-test-results.md` | raw log: full workflow test + first positioning sweeps |
+| `docs/HyperDeckEthernetProtocol.pdf` | official Ethernet protocol manual (25 pp., Dec 2024) |
+| `docs/RESTAPIForHyperDeck.pdf` | official REST API manual (47 pp., Dec 2024) |
+| `docs/HyperDeckWSControl.yaml` | websocket schema served by the deck itself (AsyncAPI 2.6.0) |
+| `docs/HyperDeckRESTControl.yaml` | REST schema served by the deck itself (62 KB, full endpoint schemas) |
+| `probes/probe.js` | read-only port/Ethernet/REST probe |
+| `probes/probe2.js` | REST + websocket probe |
+| `probes/record-test.js` | timed record experiment (one plane, verified) |
+| `probes/workflow-test.js` | full workflow test, N iterations per plane |
+| `probes/position-sweep-eth.js` / `position-sweep.js` | position sweeps (Ethernet / REST) |
+| `probes/test-pdf-reader.mjs` | legacy side-project harness — ignore |
