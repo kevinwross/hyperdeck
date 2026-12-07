@@ -1,0 +1,5 @@
+# Visual Studio workspace cache
+.vs/
+
+# Agent session artifacts
+session-state/
