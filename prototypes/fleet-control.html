@@ -23,7 +23,9 @@
   header h1 { font-size: 19px; margin: 0 0 4px; font-weight: 600; }
   header p { margin: 0 0 16px; color: var(--txt-dim); font-size: 12.5px; line-height: 1.5; }
 
-  .topzone { display: grid; grid-template-columns: minmax(560px, 1.25fr) 1fr; gap: 16px; align-items: stretch; }
+  /* Fixed 300px row: fleet control and clip selector are always the same height.
+     Clip list scrolls internally; fleet control content fits the fixed height. */
+  .topzone { display: grid; grid-template-columns: minmax(560px, 1.25fr) 1fr; grid-template-rows: 300px; gap: 16px; align-items: stretch; }
 
   /* ===== Fleet Control card ===== */
   .fleet-control {
@@ -38,7 +40,25 @@
     background: var(--bg); padding: 0 8px; font-size: 9.5px; letter-spacing: 2px; color: #7f8ea3;
   }
 
-  .fc-buttons { display: grid; grid-template-columns: repeat(2, 76px); gap: 8px; align-content: center; }
+  /* One 3-col × 4-row grid: buttons in cols 1–2, LCD / shuttle / jog in col 3.
+     LCD spans rows 1–2 so its height equals two button rows + gap (~115 px);
+     shuttle aligns with row 3 (+10s/FMS), jog with row 4 (MENU/SET). */
+  .fc-grid { display: grid; grid-template-columns: 76px 76px 1fr; gap: 8px; align-content: end; flex: 1; min-width: 0; }
+  .fc-grid > *:nth-child(1)  { grid-area: 1 / 1; }
+  .fc-grid > *:nth-child(2)  { grid-area: 1 / 2; }
+  .fc-grid > *:nth-child(3)  { grid-area: 1 / 3 / 3 / 4; } /* LCD spans rows 1–2 */
+  .fc-grid > *:nth-child(4)  { grid-area: 2 / 1; }
+  .fc-grid > *:nth-child(5)  { grid-area: 2 / 2; }
+  .fc-grid > *:nth-child(6)  { grid-area: 3 / 1; }
+  .fc-grid > *:nth-child(7)  { grid-area: 3 / 2; }
+  .fc-grid > *:nth-child(8)  { grid-area: 3 / 3; }
+  .fc-grid > *:nth-child(9)  { grid-area: 4 / 1; }
+  .fc-grid > *:nth-child(10) { grid-area: 4 / 2; }
+  .fc-grid > *:nth-child(11) { grid-area: 4 / 3; }
+  /* 11 px of space above the MENU/SET row: 8 px grid gap + 3 px margin */
+  .fc-grid [data-act="menu"], .fc-grid [data-act="set"] { margin-top: 3px; }
+  .fc-cell { min-width: 0; }
+  .fc-cell.disabled { opacity: 0.35; pointer-events: none; }
   .fcbtn {
     background: linear-gradient(180deg, #3b3b42, #2d2d33); border: 1px solid #4b4b54; border-radius: 6px;
     color: #cfcfd8; font-size: 11px; padding: 11px 2px; cursor: pointer; text-align: center; user-select: none;
@@ -53,10 +73,10 @@
   .fcbtn .sub { display: block; font-size: 8.5px; color: #8b8b96; margin-top: 2px; letter-spacing: 0; }
   .fcbtn.armed .sub, .fcbtn.autostop-active .sub { color: #9fd4ee; }
 
-  .fc-lcd-zone { flex: 1; display: flex; flex-direction: column; gap: 9px; min-width: 250px; }
   .fc-lcd {
     background: var(--lcd-bg); border: 1px solid var(--lcd-edge); border-radius: 6px;
     padding: 9px 14px 11px; margin: 0 6px; box-shadow: inset 0 0 18px rgba(20,80,120,0.18);
+    display: flex; flex-direction: column; justify-content: space-between;
   }
   .fc-row1 { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--lcd-dim); }
   .fc-match { color: #9fd8f0; font-weight: 600; }
@@ -75,8 +95,6 @@
   .fc-autostop.on { color: #8dffb0; }
   .fc-countdown { font-family: Consolas, monospace; font-size: 14px; color: #ffd98e; letter-spacing: 1px; }
 
-  .fc-transport { display: flex; flex-direction: column; gap: 8px; }
-  .fc-transport.disabled { opacity: 0.35; pointer-events: none; }
   .ctl-label { font-size: 9.5px; color: var(--txt-dim); text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 3px; display: flex; justify-content: space-between; }
   .ctl-label .val { color: #aab; text-transform: none; letter-spacing: 0; }
   .track { height: 20px; background: #101014; border: 1px solid #34343c; border-radius: 10px; position: relative; cursor: pointer; }
@@ -114,7 +132,7 @@
   .cs-ready { font-size: 10.5px; color: #8dffb0; background: rgba(40,90,60,0.25); border: 1px solid #2a5a40; border-radius: 6px; padding: 6px 10px; display: none; }
   .cs-ready.show { display: block; }
   .cs-ready .rt { font-family: Consolas, monospace; color: #bfe9ff; }
-  .cs-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; max-height: 260px; }
+  .cs-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; flex: 1; min-height: 0; }
   .cs-node { display: flex; flex-direction: column; }
   .cs-head { display: flex; align-items: center; gap: 7px; background: #1c1c22; border: 1px solid #303038; border-radius: 6px; padding: 7px 9px; cursor: pointer; font-size: 11.5px; }
   .cs-head:hover { border-color: #4a4a56; }
@@ -171,18 +189,10 @@
 <div class="topzone">
   <!-- ===== FLEET CONTROL ===== -->
   <div class="fleet-control">
-    <div class="fc-buttons">
+    <div class="fc-grid">
+      <!-- Row 1: REC / STOP — the LCD (col 3) spans rows 1–2 -->
       <div class="fcbtn rec-active" id="btnRec" data-act="rec">● REC<span class="sub">record all</span></div>
-      <div class="fcbtn" data-act="stop">■ STOP<span class="sub">stop all</span></div>
-      <div class="fcbtn" data-act="play">▶ PLAY<span class="sub">play all</span></div>
-      <div class="fcbtn" id="btnAutoStop" data-act="autostop">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
-      <div class="fcbtn disabled" id="btnAdd10" data-act="add10">+10s<span class="sub">extend</span></div>
-      <div class="fcbtn armed" id="btnFms" data-act="fms">FMS<span class="sub" id="fmsSub">armed</span></div>
-      <div class="fcbtn" data-act="menu">MENU<span class="sub">event / FMS</span></div>
-      <div class="fcbtn" data-act="set">SET<span class="sub">match / prefix</span></div>
-    </div>
-
-    <div class="fc-lcd-zone">
+      <div class="fcbtn" id="btnStop" data-act="stop">■ STOP<span class="sub">stop all</span></div>
       <div class="fc-lcd">
         <div class="fc-row1">
           <span class="fc-event" id="fcEvent">EVENT: Riverside Regional</span>
@@ -204,17 +214,23 @@
           <span class="fc-fms armed" id="fcFms">FMS ARMED</span>
         </div>
       </div>
-
-      <div class="fc-transport" id="fcTransport">
-        <div>
-          <div class="ctl-label"><span>Shuttle · fleet</span><span class="val" data-shuttle-val>34%</span></div>
-          <div class="track" data-act="shuttle"><div class="fillbar" style="width:34%"></div><div class="handle" style="left:34%"></div></div>
-        </div>
-        <div>
-          <div class="ctl-label"><span>Jog · fleet <span style="opacity:.6">(scroll)</span></span><span class="val" data-jog-val>0 fr</span></div>
-          <div class="jog-hints"><span>&lt;&lt;&lt;</span><span>&gt;&gt;&gt;</span></div>
-          <div class="track jog-track" data-act="jog"><div class="handle" style="left:50%"></div></div>
-        </div>
+      <!-- Row 2: PLAY / AUTO STOP -->
+      <div class="fcbtn" id="btnPlay" data-act="play">▶ PLAY<span class="sub">play all</span></div>
+      <div class="fcbtn" id="btnAutoStop" data-act="autostop">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
+      <!-- Row 3: +10s / FMS — shuttle (col 3) -->
+      <div class="fcbtn disabled" id="btnAdd10" data-act="add10">+10s<span class="sub">extend</span></div>
+      <div class="fcbtn armed" id="btnFms" data-act="fms">FMS<span class="sub" id="fmsSub">armed</span></div>
+      <div class="fc-cell" id="cellShuttle">
+        <div class="ctl-label"><span>Shuttle · fleet</span><span class="val" data-shuttle-val>34%</span></div>
+        <div class="track" data-act="shuttle"><div class="fillbar" style="width:34%"></div><div class="handle" style="left:34%"></div></div>
+      </div>
+      <!-- Row 4: MENU / SET — jog (col 3) -->
+      <div class="fcbtn" data-act="menu">MENU<span class="sub">event / FMS</span></div>
+      <div class="fcbtn" data-act="set">SET<span class="sub">match / prefix</span></div>
+      <div class="fc-cell" id="cellJog">
+        <div class="ctl-label"><span>Jog · fleet <span style="opacity:.6">(scroll)</span></span><span class="val" data-jog-val>0 fr</span></div>
+        <div class="jog-hints"><span>&lt;&lt;&lt;</span><span>&gt;&gt;&gt;</span></div>
+        <div class="track jog-track" data-act="jog"><div class="handle" style="left:50%"></div></div>
       </div>
     </div>
 
@@ -509,8 +525,10 @@ function renderFleet(){
   document.getElementById('fcDecks').textContent = `${fleet.decksReady}/${fleet.decksTotal} decks`;
   document.getElementById('fcMatch').textContent = 'MATCH ' + fleet.matchNumber;
 
-  // REC button state
+  // Transport button states — active fleet state colors the button (Rec=red, Play/Stop=green)
   document.getElementById('btnRec').className = 'fcbtn' + (fleet.status==='rec' ? ' rec-active' : '');
+  document.getElementById('btnStop').className = 'fcbtn' + (fleet.status==='stop' ? ' stop-active' : '');
+  document.getElementById('btnPlay').className = 'fcbtn' + (fleet.status==='play' ? ' play-active' : '');
   // FMS button
   document.getElementById('btnFms').className = 'fcbtn' + (fleet.fmsArmed ? ' armed' : '');
   document.getElementById('fmsSub').textContent = fleet.fmsArmed ? 'armed' : 'off';
@@ -530,8 +548,9 @@ function renderFleet(){
     lbl.textContent = 'AUTO STOP · off';
     cd.textContent = '';
   }
-  // Fleet shuttle/jog grey out during playback
-  document.getElementById('fcTransport').className = 'fc-transport' + (fleet.status==='play' ? ' disabled' : '');
+  // Fleet shuttle/jog cells grey out during playback
+  document.getElementById('cellShuttle').classList.toggle('disabled', fleet.status === 'play');
+  document.getElementById('cellJog').classList.toggle('disabled', fleet.status === 'play');
   // Fleet health light (top-right)
   const hl = document.getElementById('fcHealth');
   const ht = document.getElementById('fcHealthText');
