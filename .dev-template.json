@@ -1,0 +1,10 @@
+{
+  "template": "DevTemplate",
+  "version": "0.7.2",
+  "syncedAt": "2026-12-08",
+  "targets": [
+    "windows",
+    "linux",
+    "linux-arm64"
+  ]
+}
