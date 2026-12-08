@@ -270,7 +270,7 @@ Ergonomics practice runs (drag/wheel, pre-roll value) are operator-feedback item
 | D-4 | Tag data model (R-44) | **Take-anchored** offsets + cached absolute TC; delete + undo + dedupe + export. |
 | D-5 | Master change | **Free change anytime** (deviation). Mitigated by take-anchored tags (D-4); keep a TC-continuity warning on master change/swap. |
 | D-6 | Controller stack & UI framework | **Node.js daemon + vanilla-JS UI** (Kevin 2026-12-08; heavy VS Code user, so Node's VS Code/DevTools debugging fits). Daemon reuses the bench-proven probe disciplines (Ethernet/REST/websocket); persistence append-only JSONL (or `better-sqlite3`); UI is a vanilla-JS port of the merged prototype; fake-HyperDeck server + simulate mode live in the same runtime. |
-| D-7 | Persistence (R-43) | **Durable store + backup** (SQLite/append-only JSONL per event; backup button). |
+| D-7 | Persistence (R-43) | **Durable store + backup** — **append-only JSONL per event (pure JS, zero native deps; Kevin 2026-12-08)** so Windows/Linux/Pi all run the same code; backup = copy the file. SQLite (native) optional later with per-target artifacts. |
 | D-8 | Restart recovery (R-43) | **Adopt in-progress** recordings; never start a duplicate take. |
 | D-9 | File-naming grammar | **Custom:** take name = `{event}_{round}_{match}_{take}`; the **on-deck filename appends `_{deckid}`** = **last 4 hex digits of the deck's MAC** (the stable `unique id`; confirm equality on bench) so all decks' footage can sit in one directory without collisions; **strip `_{deckid}` on readback** to recover the take name. `append timestamp` off; sanitised. (Supersedes R-08's "byte-identical filename": take *name* is shared, on-deck *filename* is per-deck.) |
 | D-10 | Auto-stop semantics | **Expected stop at match length** (deviation): AUTO STOP default = match length (~2:30) and is the normal stop; +10 s / override handle overruns. |
@@ -279,7 +279,7 @@ Ergonomics practice runs (drag/wheel, pre-roll value) are operator-feedback item
 | D-13 | Per-deck transport semantics | **Live only when solo**; status-only otherwise; Rec impossible on a fleet deck. (Prototype must be updated to match.) |
 | D-14 | Settings IA | **One authoritative editor per parameter**; no duplication across MENU / settings tab / tag page. |
 | D-15 | Auth & credentials (R-49) | **LAN trust + optional PIN**; FMS key in restricted file, never logged. |
-| D-16 | Deployment host | **Dedicated host + fallback** (mini-PC/laptop, auto-start, static IP, UPS, documented manual fallback). |
+| D-16 | Deployment host | **Dedicated host + fallback** — may be Windows x64, Linux x64, or Raspberry Pi ARM64 (Kevin 2026-12-08); auto-start per-OS (service / systemd); static IP reservation; UPS; documented manual fallback. |
 | D-17 | Non-chainable decks | **Parked — verify when hardware available** (Kevin 2026-12-08; a non-TC deck is being acquired; deal with it then). Working assumption: such decks generate TC from their internal NTP clock (≈ local time), tracking the chain within tolerance (small offsets OK for replay); a **TC-proximity gate** excludes a far-off deck; the per-clip offset map is an optional refinement. Supersedes the clip-relative (00:00:00:00) inference in findings §11. |
 | D-18 | Supported fleet envelope (R-52) | **4–12 × HD-Mini class**, fw 9.x, 1080p60; heterogeneous admitted w/ warning. |
 | D-19 | R-09 per-deck clip list | **Include in v1** (deviation); design requirements to be discussed as a todo. |
