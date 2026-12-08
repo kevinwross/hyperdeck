@@ -149,6 +149,14 @@ IDs are preserved from the interview for traceability. Grouped by subsystem.
 | R-52 | **Supported fleet envelope & admission:** model/firmware/format envelope (v1: HD-Mini class, fw 9.x, 1080p60); heterogeneous decks admitted with warning only; capability profiles are a later feature, not v1. Discovery/enrollment: scan subnet on 9993, read `device info`, match by `unique id`, flag unknown/absent decks; DHCP-reservation guidance. |
 | R-53 | **Non-chainable decks — pending hardware (D-17):** verify on the acquired non-TC deck, then implement. Working model: internal NTP/local-time TC approximates the chain TC within tolerance (small offsets OK for replay); gate inclusion on **TC proximity** (exclude a far-off deck — timezone/clock error) and flag residual drift on the deck card; per-clip offset map optional. Supersedes the clip-relative 00:00:00:00 inference (findings §11). |
 
+### 3.11 Coverage markers added 2026-12-08 (Kevin)
+
+| ID | Requirement |
+|---|---|
+| R-54 | **Fleet roster add/remove at an event** (replace a faulty deck, add an angle). Discovery tool scans candidate IPs on Ethernet 9993, reads `device info` (`unique id`/MAC, model, fw, name), lists found-but-unconfigured decks; operator confirms to **add** (then configure TC role + format conformance + pass gates before participating) or **decommission** to remove (reconcile any in-flight take). |
+| R-55 | **Guarded fleet-format maintenance (event start).** Explicit, operator-invoked, confirmation-gated, idle-only (never during a take) command that formats each deck's card (two-step token protocol), clears clips, and resets tag lists for the new event. Deliberately outside the R-46 never-do list (that governs automatic writes; this is human action). |
+| R-56 | **Tag delete affordance.** Each tag row in the clip selector carries a small [x]/trash control that deletes the tag, with the R-44 short undo window. |
+
 ---
 
 ## 4. UI design (established by prototype)
@@ -248,6 +256,7 @@ A methodical register so the plan can be finalized issue-by-issue. Status key: *
 | E-15 | Per-deck jog during playback (affects only the soloed deck?) | R-15/R-24 workflow | P2 |
 | E-16 | 8–12 deck scale test (bench + simulated decks) | R-52 envelope | P2 |
 | E-17 | **Non-chainable deck TC behaviour** (internal NTP/local TC vs chain; drift/proximity; timezone effect) — when the non-TC hardware arrives | R-53 / D-17 implementation | P2 (pending hardware) |
+| E-18 | **NTP / clock control — mechanism confirmed to exist:** the BMD HyperDeck setup tool has an NTP panel with a **Set** button that updates the clock (Kevin 2026-12-08), so a mechanism exists. Dig it out: capture the tool's traffic when pressing Set (reveals endpoint/protocol) or probe undocumented endpoints; also **confirm whether decks NTP-sync on power-up** (if always, runtime forcing may be unnecessary). Fallback: LAN NTP server on the controller host. | R-53 internal-clock accuracy; clock hygiene | P1 |
 
 Ergonomics practice runs (drag/wheel, pre-roll value) are operator-feedback items, not bench experiments; they fold into the rehearsal checklist (R-50).
 
@@ -305,7 +314,7 @@ Source key: **K** = stated by Kevin in the interview/prototype rounds · **P** =
 ## 7. Next steps
 
 1. **Follow-ups from the 2026-12-08 decision walk:** discuss the **R-09 / D-19** per-deck clip-list design requirements (todo); update the merged prototype for **D-13** (deck transport live-only-when-solo) and **D-21** (seek gated on not-recording/playing); run **E-3** (naming/collision) to validate the `_{deckid}` grammar; the **deckid source** is the MAC / `unique id` last-4 hex (stable + unique, replacing the DHCP-fragile IP) — confirm on the bench that `device info`'s `unique id` is the MAC; design the **tag-management/setup page** and the **full settings page** under the D-14 IA.
-2. **Architecture plan:** daemon (Node, reusing probe disciplines) + web UI implementing the §4 design; API surface; state model (current take, tags, solo/auto-fleet, fleet status); FMS adapter seam; verification gates as first-class pipeline stages.
+2. **Architecture plan:** drafted in **`hyperdeck-architecture.md`** (v0.1) — daemon modules, per-deck + fleet state machines, command-legality matrix, data model, record/playback pipelines, TC monitor, FMS seam, persistence/recovery, API surface, Node project structure, testing/rehearsal, and an R/D→module mapping.
 3. **Bench experiments** for the §6.1 items, in an order that keeps the deck fleet healthy (gates on, gentle cadence).
 4. **Implementation plan** with phases + acceptance criteria (dry-run mode first, per handoff §6.4), built on the §4 UI baseline.
 

@@ -244,6 +244,32 @@ A transient post-idle state: run 1 was the first REST write after a long idle pe
 
 ---
 
+## 13. Internal-clock (off-chain) TC accuracy — 2026-12-08
+
+**Attempt timestamp:** 2026-12-08T11:39:22-08:00 (America/Los_Angeles). **Probe:** `probes/tc-compare.js` (read-only). **Setup:** `.151` removed from the TC daisy chain and set `timecode input: internal` (confirmed via `probes/probe.js`), so it runs on its own NTP-synchronized internal clock while `.153` (master), `.227`, `.238` remain chained. Tests the R-53/D-17 working model: does an internal-clock deck's TC track the chain closely enough for replay?
+
+**Method:** 12 samples × 5 s @60 fps of `GET /transports/0/timecode` (display TC) on all four units; per-sample frame delta of each unit vs the master `.153`. Sample window TC `11:35:18`–`11:36:14`.
+
+**Result `[VERIFIED for this window]`:**
+
+| Unit | Δ vs master (frames) | Drift over window |
+|---|---|---|
+| **.151 (internal, off-chain)** | −1 … +3, mean **0.5** | **+1 fr / 60 s** |
+| .227 (chain) | −2 … +2, mean −1.3 | 0 fr |
+| .238 (chain) | −2 … +2, mean −0.8 | +2 fr |
+
+The internal-clock unit's deviation (max |Δ| = 3 fr ≈ 0.05 s) is the **same magnitude as the normal chain-slave spread** — i.e. it is read-instant/sampling skew, not real desync — and it does **not** drift away from the chain over the window (+1 fr total).
+
+**Pass criterion (Kevin, 2026-12-08):** within a margin of **3 keyframe slots** (GOP = 1 s of footage ⇒ ~3 s ≈ 180 fr @60) = pass; outside that, dig deeper. Measured max |Δ| = 3 fr ⇒ **pass with a large margin**.
+
+**Verdict:** an NTP-synchronized internal clock tracks the chain within tolerance and is stable over the window — **acceptable for replay purposes**. Supports the R-53 model (internal TC ≈ chain TC; TC-proximity gate remains the safeguard for a far-off deck).
+
+**Caveats:** (1) 60 s window proves short-term accuracy/stability, not multi-hour drift (NTP should keep it tight; a long soak would confirm). (2) `.151` is chainable hardware set to internal — a good **proxy**, but a true no-jack non-chainable deck is still unverified (E-17); this is supporting evidence, not a substitute.
+
+**Follow-up (Kevin):** re-run the same probe in a few hours to confirm the timecode **holds** over time (soak). Threshold unchanged: within 3 keyframe slots = pass; outside → investigate. For the soak, raise sample count/interval: `node probes/tc-compare.js <samples> <intervalMs> 60`.
+
+---
+
 ## Repro
 
 ```
@@ -254,4 +280,5 @@ node probes/workflow-test.js ethernet 5 192.168.10.153 60   # full workflow, N i
 node probes/position-sweep-eth.js 25000 25100 192.168.10.153 60   # Ethernet position sweep
 node probes/position-sweep.js 25000 25100 192.168.10.153 60       # REST position sweep
 node probes/fanout-record.js fanout 15                            # 4-unit TC liveness GATE (hard abort) + fan-out record + sync report (§11/§12)
+node probes/tc-compare.js 12 5000 60                               # internal-clock vs chain TC accuracy (§13); raise samples/interval for a soak
 ```

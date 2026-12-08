@@ -1,0 +1,247 @@
+# HyperDeck Fleet Controller — Architecture
+
+**Version:** 0.1 (draft) · **Date:** 2026-12-08 · **Stack:** Node.js daemon + vanilla-JS UI (D-6)
+**Companion to:** `hyperdeck-plan.md` (requirements R-IDs, decisions D-IDs, open register). Verified platform facts live in `docs/empirical-findings.md`; this doc is the *how*, the plan is the *what/why*.
+**Pointer:** `hyperdeck-plan.md` §7 references this document as the architecture step.
+
+---
+
+## 0. Principles
+
+1. **Single-writer daemon.** The daemon is the only process that talks to decks. Browser tabs are read/submit clients (D-20).
+2. **Gates are first-class pipeline stages**, not afterthoughts (plan §3.9, R-40/R-41).
+3. **Verify after every write**; never trust an ack (record ack ≠ rolling; REST 204 → GET to confirm).
+4. **Reuse the bench-proven disciplines** from `probes/`: one persistent Ethernet socket per deck + `watchdog: period: 0`; REST `Content-Length` + fresh connections + retries; websocket subscribe-as-snapshot.
+5. **Dry-run / simulate first** (R-50): every write path is gated behind a mode flag; a fake-HyperDeck server enables dev/testing without the bench.
+6. **Capability profiles, not firmware branching** (R-52).
+7. **Fail loud, degrade gracefully**: partial-failure policy (b) + tiered gate policy (D-1); never silently drop a deck.
+
+---
+
+## 1. Component overview
+
+```
+┌────────────────────────────  Browser (rack + remote)  ────────────────────────────┐
+│  UI: main panel · deck strip · clip selector · settings tab · tag page            │
+│        (vanilla JS; served as static assets by the daemon)                        │
+└───────────────▲───────────────────────────────────────────────▲───────────────────┘
+                │ HTTP API (commands, reads)                     │ WebSocket (state/event push)
+┌───────────────┴───────────────────────────────────────────────┴───────────────────┐
+│  DAEMON (Node.js, single-writer)                                                  │
+│                                                                                   │
+│  api-server ──► fleet-orchestrator ──► deck-session[]  (1 per deck)               │
+│      │               │                     ├─ Ethernet socket (control/precision) │
+│      │               │                     └─ REST client   (status/verify/events)│
+│      │               ├─ tc-monitor  (background health/lockstep)                  │
+│      │               ├─ take-manager (records, normalization, post-take verify)   │
+│      │               ├─ tag-manager  (tags, scoping, export)                      │
+│      │               └─ fms-adapter  (seam + mock)                                │
+│      │                                                                            │
+│      ├─ settings-store (config profiles, save/load)                               │
+│      ├─ event-store    (persistence: takes/tags/match; startup recovery)          │
+│      └─ audit-log      (action/actor/time/result/gate details)                    │
+│                                                                                   │
+│  tools/: fake-deck-server (simulates N decks) · simulate mode (no deck writes)    │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Module responsibilities**
+
+| Module | Responsibility |
+|---|---|
+| `deck-session` | Per-deck Ethernet socket (preamble, watchdog-off, reconnect→resync) + REST client; exposes `transport info`, `configuration`, record/stop/seek/play/jog/shuttle primitives with verify-after-write. One instance per configured deck, keyed by `unique id`. |
+| `fleet-orchestrator` | Fan-out of fleet commands; applies solo/auto-fleet filtering and partial-failure policy (b); sequences gates; owns the fleet-mode state machine. |
+| `tc-monitor` | Background TC health sampling (1–2 s) across the fleet; rolling "last verified in lockstep"; feeds the health indicator and the R-40 freshness gate. |
+| `take-manager` | Take records (name, per-deck files, start TC, duration), TC normalization (R-08), post-take verification (async), DEGRADED marking. |
+| `tag-manager` | Tag creation (preset buttons), take-anchored storage (D-4), scoping by match, label edit, delete/undo/dedupe, export. |
+| `settings-store` | Config profiles (roster, TC master, tag labels, pre-roll, speeds, FMS, post-roll); save/load; single authoritative editor per param (D-14). |
+| `event-store` | Durable append-only store (JSONL or SQLite) of takes/tags/match/settings; written on every mutation; startup recovery/adopt (D-7/D-8). |
+| `fms-adapter` | The FMS seam (D-11): interface now, mock impl for rehearsals; drives auto-start/stop + match scoping; idempotent. |
+| `api-server` | HTTP commands/reads + WebSocket push; single-writer enforcement; auth/PIN (D-15); serves static UI. |
+| `audit-log` | Append-only log of actions (actor, time, duration, result, gate details); exportable (R-51). |
+
+### 1.1 Fan-out concurrency model
+
+Fleet size is dynamic, **1–12 units (avg 4)**. Commands fan out **concurrently — one in-flight command per deck** — because the single-threaded-server constraint is **per deck, not global**: a request to deck A never blocks deck B.
+
+- **Ethernet:** one persistent socket per deck; within a deck, commands serialize over that socket (line-oriented CR LF). Across decks the sockets are independent, so a fan-out command goes out on all sockets in parallel.
+- **REST:** one client per deck; never a request storm against a single deck; across decks, parallel.
+- **Event loop:** 12 concurrent async I/O operations is trivial for Node — no thread pool / workers. Concurrency ceiling = fleet size (≤12); an optional limiter is safety, not a requirement.
+- **Failure isolation:** fan out with `Promise.allSettled` + per-deck timeout and classification, so one bad deck never aborts the fan-out (partial-failure policy b); the tiered gate (D-1) decides abort vs degrade.
+- **Concurrent dispatch ≠ simultaneous roll:** per-deck ack→roll latency varies (0.1–5.1 s), so 12 concurrent commands do not yield 12 simultaneous rolls. The orchestrator confirms roll per deck; playback start skew is bounded by the TC chain + gates and `playrange` pre-arm (measured by E-2).
+- **Fleet-level serialization:** only one state-mutating fleet operation at a time (fleet-mode state machine); *within* an operation, fan out concurrently. TC-monitor sampling and verification polling follow the same pattern (concurrent across decks, serialized within a deck).
+
+---
+
+## 2. Per-deck state machine
+
+States: `OFFLINE → CONNECTING → {IDLE | RECORDING | PLAYING} → FINALIZING → IDLE`, plus `FAULT`.
+
+| From | To | Trigger |
+|---|---|---|
+| OFFLINE | CONNECTING | deck discovered / socket opened |
+| CONNECTING | IDLE | preamble read + state re-read OK |
+| CONNECTING | FAULT | connect/preamble timeout after retries |
+| IDLE | RECORDING | record command acked **and** `recording:true` observed |
+| RECORDING | FINALIZING | stop commanded |
+| FINALIZING | IDLE | file finalized + post-take verify scheduled |
+| IDLE | PLAYING | play commanded + `status:play` observed |
+| PLAYING | IDLE | stop, or end-of-playback detected (R-47) |
+| any | FAULT | input loss, card error, reboot, unrecoverable socket error |
+| FAULT | CONNECTING | operator retry / auto-reconnect backoff |
+
+Orthogonal per-deck flags (not states): `solo`, `autoFleet`, `identifying`, `degraded`. A deck in `RECORDING` **refuses rejoin** (D-13/R-34 rejoin rules); `SOLO` masks it from fleet commands except fleet-stop (R-31).
+
+---
+
+## 3. Fleet-mode state machine
+
+`IDLE → ARMED → RECORDING → FINALIZING → READY → PLAYING → (IDLE | next match)`; `FAULT` reachable from any.
+
+| Mode | Meaning | Fleet controls legal |
+|---|---|---|
+| IDLE | no take active | REC, settings, tag-edit, monitor visible |
+| ARMED | pre-take gate passed / awaiting trigger (FMS or button) | STOP (cancel), settings |
+| RECORDING | take rolling | STOP, +10s (if auto-stop), tag press (live TC); shuttle/jog **disabled**; seek disabled |
+| FINALIZING | stop sent, files finalizing | STOP-idempotent; tag press disabled; verify runs async |
+| READY | a take/tag is loaded, not playing | PLAY, shuttle/jog (gated by D-21), seek, speed, tag press/edit |
+| PLAYING | fleet playing a take | STOP, speed; shuttle/jog **disabled** (fleet); solo-deck jog allowed (R-24/D-13) |
+| FAULT | gate failure / hardware fault | STOP always; REC blocked until cleared |
+
+Transitions: IDLE→ARMED (gate pass or FMS arm); ARMED→RECORDING (trigger); RECORDING→FINALIZING (stop/auto-stop); FINALIZING→READY (verified) or →IDLE; READY→PLAYING (play); PLAYING→READY/IDLE (stop/end). Any →FAULT on gate/hardware failure; FAULT→IDLE on clear.
+
+---
+
+## 4. Command-legality matrix
+
+**Fleet-level** (from §3): REC only in IDLE/ARMED; STOP always; PLAY only in READY; +10s only in RECORDING with auto-stop; shuttle/jog only in READY (not RECORDING/PLAYING); tag press in RECORDING (live) and READY/PLAYING-review; settings writes gated out of RECORDING.
+
+**Per-deck** (D-13): on a **fleet (non-solo)** deck, Play/Stop/Rec/Search/Back/Fwd are **status readouts**; Rec is impossible. On a **solo** deck all its transport controls are live; shuttle/jog/speed live. Solo/Auto-fleet toggles and identify are live on any deck. (The merged prototype must be updated to match — plan §7 todo.)
+
+---
+
+## 5. Data model
+
+| Entity | Fields (key ones) |
+|---|---|
+| **Deck** | `uniqueId` (key), name, ip, model, firmware, capabilityProfile, `chainable`, `isTcMaster`, solo, autoFleet, status, health, disk {free, total, remainingRecordTime}, inputFormat, config {} |
+| **Take** | `id`, `takeName` = `{event}_{round}_{match}_{take}`, matchId, startedAt/endedAt, status (recording→finalizing→verified/degraded/aborted), startTc, durationFrames, `decks[]` {uniqueId, `file` = `{takeName}_{mac4}.mp4`, startTc, frameCount, format, anomaly} |
+| **Tag** | `id`, `takeId`, **`offsetFrames`** (from take startTc — take-anchored, D-4), `absTc` (cached/derived), label, presetLabelId, createdAt/editedAt, source (live/review) |
+| **Settings profile** | decks[], `tcMasterDeckId`, `fileListReferenceDeckId` (defaults to master), tagLabels[6], preRollSec, speedPresets[], playbackDefaultSpeed, shuttleTickMs, autoStopDurationSec, fms {host, key, enabled, failover, postRollSec} |
+| **SessionState** (not persisted) | currentTakeId, fleetMode, deck runtime states, solo flags |
+
+**Naming (D-9):** on-deck file = `{takeName}_{mac4}.mp4` where `mac4` = last 4 hex of the deck MAC / `unique id`; **strip `_{mac4}` on readback** to recover the take name. `append timestamp` off fleet-wide (conformance audit).
+
+---
+
+## 6. Record pipeline (gates first-class)
+
+1. **Trigger** — main-panel REC or FMS match-start (D-3/R-25).
+2. **Pre-take gate** — steady state: tc-monitor **freshness** check (< ~2 s old, all participants green) → issue in < 500 ms (R-40). Cold start / after fault / after idle: full two-sample 4 s lockstep gate. Plus input-signal + format guard. **Tiered failure (D-1):** master bad → abort (override); slave bad → proceed + `DEGRADED k/n` at creation; spread bad → abort + override.
+3. **Issue** — parallel `record` with explicit `clipName = {takeName}_{mac4}` (never auto-numbering; needed for live tag binding).
+4. **Roll confirmation** — poll `recording:true` per deck with timeout; classify per-deck failure; partial-failure policy (b).
+5. **Take record** created immediately (status `recording`) with expected per-deck files.
+6. **Stop → FINALIZING → async post-take verify**: `startTimecode` present + matching within tolerance; duration vs commanded; per-deck. Verify runs in the **background** (single-threaded deck servers; findings §10) and flips the take to `verified`/`degraded` — it never blocks the stop response or UI. Post-take can only **flag**, never un-record (D-1).
+7. **Mid-take failure** (card full/removed, reboot, input loss) → mark take degraded/aborted, alarm, and run stop-failure escalation (R-42).
+
+---
+
+## 7. Playback pipeline
+
+- **PLAY (in READY):** per non-solo deck, seek to the take in-point (Ethernet `goto: timeline` via a per-deck TC→timeline map, or a bounded `playrange`), then play with `single clip: true` / bounded playrange so **one take per PLAY** (R-47/D-2); apply the fleet speed preset.
+- **Tag click (D-21):** when the fleet is **not** recording/playing, seek to `tag − preRoll` (clamped to clip bounds, D-22) and enter READY; PLAY still starts playback. During recording/playing the click does not seek.
+- **End-of-playback:** detect return to `preview`; a **solo** deck stops at the end of its current clip and does not advance (R-32); fleet decks likewise bounded to the take (D-2).
+- **Speed** change mid-play is fleet-wide (R-22).
+
+---
+
+## 8. TC monitoring & health
+
+`tc-monitor` samples every 1–2 s (REST `GET /transports/0/timecode` or Ethernet `transport info`) across the fleet; detects advancing + lockstep; keeps a rolling last-good timestamp and per-deck health. Feeds: the UI health light (R-45 precedence), the R-40 freshness gate, and the **TC-proximity gate** for non-chainable decks (R-53). `reference locked` is **not** used as a TC indicator (findings §11).
+
+---
+
+## 9. FMS adapter seam (D-11)
+
+Interface: `onMatchStart(matchId, round)`, `onMatchStop(matchId)`. The adapter translates FMS notifications into fleet actions (auto-start recording; auto-stop re-arming the post-roll countdown) and match scoping for tags/takes. Idempotent on duplicate/out-of-sequence events. A **mock FMS** server supports rehearsals (R-50). Failover on connection loss = revert to manual (settings).
+
+---
+
+## 10. Persistence & recovery (D-7/D-8)
+
+Durable append-only store (JSONL via `node:fs` initially; SQLite optional later), event-scoped, written on every mutation (takes, tags, match, settings). **Startup recovery:** reload the event store; **discover decks already recording and adopt** the in-progress recording as a take (bind clip name + start TC from readback); never silently start a second take. Stop-failure escalation + visible "STILL RECORDING" (R-42). One-click backup/export of the event store.
+
+---
+
+## 11. API surface
+
+**HTTP:** `GET /api/state` · `GET /api/decks` · `GET /api/takes` · `GET /api/tags?match=` · `POST /api/fleet/{record,stop,play,seek,speed}` · `POST /api/tags` · `PATCH /api/tags/:id` · `DELETE /api/tags/:id` · `GET/PUT /api/settings` · `POST /api/decks/:id/{solo,autoFleet,identify}` · `POST /api/external/record` (FMS/manual trigger) · `GET /api/audit` · `POST /api/export`.
+**WebSocket push:** deck-state, take-state, tag-added, settings-changed, health, fleet-mode.
+**Auth (D-15):** optional PIN / shared secret; stated bind address; no destructive action from a remote client without confirm.
+
+---
+
+## 12. Node project structure
+
+```
+hyperdeck/
+  src/
+    daemon/
+      index.js               entry; modes: armed | simulate | dry-run
+      deck-session.js        Ethernet + REST per deck
+      fleet-orchestrator.js  fan-out, gates, solo/auto-fleet, fleet-mode
+      tc-monitor.js          background health/lockstep
+      take-manager.js        takes, normalization, post-take verify
+      tag-manager.js         tags, scoping, export
+      settings-store.js      profiles, save/load
+      event-store.js         persistence + recovery
+      fms-adapter.js         + fms-mock.js
+      api-server.js          HTTP + WS, single-writer, auth
+      audit-log.js
+      state-machines.js      per-deck + fleet modes + legality
+      naming.js              take name + mac4 suffix/strip
+    ui/                      static, served; port of merged prototype
+      index.html  app.js  styles.css
+    shared/                  TC math, naming, constants (used by daemon + UI + tests)
+  test/                      node:test unit tests
+  tools/fake-deck-server.js  simulates N decks (dev, scale, failure injection)
+  probes/                    existing bench probes (kept; source of proven discipline)
+  package.json               ESM; no build step for UI
+```
+
+---
+
+## 13. Testing & rehearsal (R-50)
+
+- `node:test` unit tests: TC math, naming (incl. strip), state machines, gate/tier logic, normalization.
+- `fake-deck-server` for fan-out, 8–12-deck scale, and failure injection without the bench.
+- `simulate` mode for UI training/demo with a mock fleet.
+- Rehearsal checklist + the E-register (plan §6.1) gate all hardware work; E-1 (stopped-deck output) and E-6 (record-start budget) are P0 before more UI is built on assumptions.
+
+---
+
+## 14. Mapping to requirements & decisions
+
+| R / D | Module(s) |
+|---|---|
+| R-40 / R-41 / D-1 gates | fleet-orchestrator + tc-monitor |
+| R-43 / R-44 / D-4 / D-7 / D-8 persistence+tags | event-store + tag-manager |
+| R-47 / D-2 / D-21 / D-22 playback | fleet-orchestrator + deck-session |
+| R-08 / R-53 / D-9 naming+normalization | naming.js + take-manager + tc-monitor |
+| D-13 legality | fleet-orchestrator + ui |
+| D-20 single-writer | api-server |
+| D-11 FMS | fms-adapter |
+| R-50 sim/fake/rehearsal | tools/fake-deck-server + simulate mode |
+| R-45 status model | deck-session health + tc-monitor |
+| R-49 auth | api-server |
+| D-5 master change / D-14 settings IA | settings-store + tag-manager |
+
+---
+
+## 15. Fleet roster management & maintenance (R-54 / R-55 / R-56 / E-18)
+
+- **Discovery tool** (`tools/discover.js`): scan the configured subnet/range on Ethernet 9993, read `device info` per responder, dedupe by `unique id`; report found / unconfigured / absent decks. (Not a MAC scan — IPs are scanned; each deck reports its MAC-format `unique id`.)
+- **Roster add/remove (R-54):** roster lives in `settings-store`. Add flow: discover → operator confirm → configure TC role + run conformance audit (R-46) → pass gates → participate. Remove/decommission: flag absent; reconcile any in-flight take (mark degraded/aborted).
+- **Maintenance / fleet-format (R-55):** a `maintenance` operation in `fleet-orchestrator`, mode-gated to IDLE and behind a typed confirmation; performs the two-step token `format` per deck, clears clips, and resets the event tag lists via `event-store`. Kept separate from the normal write path so the R-46 never-do list still forbids *automatic* formatting.
+- **Tag delete (R-56):** UI affordance (small [x]/trash on each tag row) + `DELETE /api/tags/:id` with the R-44 undo window.
+- **NTP / clock (E-18):** the BMD setup tool's NTP panel + **Set** button proves a mechanism exists — dig it out by capturing the tool's Set traffic (endpoint/protocol) or probing undocumented endpoints; confirm whether decks NTP-sync on power-up (may remove the need to force at runtime). Fallback: LAN NTP server on the controller host, keeping internal-clock decks (R-53) synced without internet.
