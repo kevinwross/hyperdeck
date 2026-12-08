@@ -108,18 +108,36 @@
   }
   .clip-selector::before { content: "CLIP SELECTOR · TC MASTER SOURCE"; position: absolute; top: -9px; left: 14px; background: var(--bg); padding: 0 8px; font-size: 9.5px; letter-spacing: 2px; color: #7f8ea3; }
   .cs-tags { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
-  .tag-btn { background: #2a2a32; border: 1px solid #44444e; border-radius: 6px; color: #c5c5d0; font-size: 10.5px; padding: 9px 2px; cursor: pointer; text-align: center; user-select: none; }
+  .tag-btn { background: #2a2a32; border: 1px solid #44444e; border-radius: 6px; color: #c5c5d0; font-size: 10.5px; padding: 9px 2px; cursor: pointer; text-align: center; user-select: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tag-btn:hover { border-color: #5a5a66; }
   .tag-btn:active { background: #3a3a44; }
-  .cs-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 230px; }
-  .cs-clip { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #1c1c22; border: 1px solid #303038; border-radius: 6px; padding: 8px 10px; cursor: pointer; font-size: 11.5px; }
-  .cs-clip:hover { border-color: #4a4a56; }
-  .cs-clip.current { border-color: #4a9cc9; background: #16222e; }
+  .cs-ready { font-size: 10.5px; color: #8dffb0; background: rgba(40,90,60,0.25); border: 1px solid #2a5a40; border-radius: 6px; padding: 6px 10px; display: none; }
+  .cs-ready.show { display: block; }
+  .cs-ready .rt { font-family: Consolas, monospace; color: #bfe9ff; }
+  .cs-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; max-height: 260px; }
+  .cs-node { display: flex; flex-direction: column; }
+  .cs-head { display: flex; align-items: center; gap: 7px; background: #1c1c22; border: 1px solid #303038; border-radius: 6px; padding: 7px 9px; cursor: pointer; font-size: 11.5px; }
+  .cs-head:hover { border-color: #4a4a56; }
+  .cs-node.current > .cs-head { border-color: #4a9cc9; background: #16222e; }
+  .cs-toggle { width: 14px; text-align: center; color: #7f8ea3; font-size: 10px; flex: none; }
+  .cs-head-main { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex: 1; min-width: 0; }
   .cs-name { color: var(--txt); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .cs-clip.current .cs-name { color: #bfe9ff; }
-  .cs-meta { color: var(--txt-dim); font-size: 10px; white-space: nowrap; }
-  .cs-degraded { color: var(--yellow); font-size: 9.5px; border: 1px solid #6a5a20; border-radius: 6px; padding: 0 5px; }
-  .cs-current-tag { font-size: 9px; color: #7fd8a8; border: 1px solid #2a5a40; border-radius: 6px; padding: 0 5px; }
+  .cs-node.current .cs-name { color: #bfe9ff; }
+  .cs-meta { color: var(--txt-dim); font-size: 10px; white-space: nowrap; flex: none; }
+  .cs-badge { font-size: 9px; border-radius: 6px; padding: 0 5px; flex: none; }
+  .cs-current-tag { color: #7fd8a8; border: 1px solid #2a5a40; }
+  .cs-degraded { color: var(--yellow); border: 1px solid #6a5a20; }
+  .cs-tagcount { color: #7f8ea3; border: 1px solid #3a3a44; font-size: 9px; border-radius: 6px; padding: 0 5px; flex: none; }
+  .cs-tagwrap { display: flex; flex-direction: column; gap: 2px; padding: 3px 0 4px 21px; }
+  .cs-tag { display: flex; align-items: center; gap: 8px; background: #191920; border: 1px solid #2a2a32; border-radius: 5px; padding: 5px 9px; font-size: 11px; cursor: pointer; }
+  .cs-tag:hover { border-color: #45454f; }
+  .cs-tag.loaded { border-color: #4a9cc9; background: #16222e; }
+  .cs-tag-tc { font-family: Consolas, monospace; color: #9fd8f0; flex: none; }
+  .cs-tag-label { color: var(--txt); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cs-tag-label.editing { overflow: visible; }
+  .cs-tag-label input { width: 100%; background: #101014; border: 1px solid #4a9cc9; color: var(--txt); border-radius: 4px; padding: 2px 6px; font-size: 11px; }
+  .cs-tag-hint { color: #5a5a66; font-size: 9px; flex: none; }
+  .cs-tag.loaded .cs-tag-hint { color: #7fd8a8; }
 
   .note { margin-top: 18px; font-size: 11px; color: var(--txt-dim); line-height: 1.6; border-top: 1px solid #2c2c34; padding-top: 12px; }
   .deck-zone-hint { margin-top: 16px; border: 1px dashed #45454e; border-radius: 10px; padding: 12px 16px; color: var(--txt-dim); font-size: 12px; text-align: center; }
@@ -146,8 +164,8 @@
 <body>
 
 <header>
-  <h1>HyperDeck Fleet Controller — Top Zone Prototype (draft 2)</h1>
-  <p><b>Fleet Control</b> now mirrors the deck cards: status light top-right, fleet-wide shuttle + jog beneath the time display, auto-stop countdown on the LCD. <b>AUTO STOP</b> gates <b>+10s</b>; <b>SET</b> configures match number + filename prefix. Deck cards continue below.</p>
+  <h1>HyperDeck Fleet Controller — Top Zone Prototype (draft 3)</h1>
+  <p><b>Fleet Control</b> (left) and the <b>Clip Selector</b> (right). The clip list is the TC master's working set; each file expands to its <b>tag tree</b> (timecode + editable label, newest first). Preset buttons capture the current TC; clicking a tag loads it, ready to play. Deck cards continue below.</p>
 </header>
 
 <div class="topzone">
@@ -215,14 +233,8 @@
 
   <!-- ===== CLIP SELECTOR ===== -->
   <div class="clip-selector">
-    <div class="cs-tags">
-      <div class="tag-btn">Penalty</div>
-      <div class="tag-btn">Score</div>
-      <div class="tag-btn">Defense</div>
-      <div class="tag-btn">Offense</div>
-      <div class="tag-btn">Crazy</div>
-      <div class="tag-btn">Notable</div>
-    </div>
+    <div class="cs-tags" id="csTags"></div>
+    <div class="cs-ready" id="csReady"></div>
     <div class="cs-list" id="csList"></div>
   </div>
 </div>
@@ -232,7 +244,7 @@
 </div>
 
 <div class="note">
-  Draft 2 for discussion. AUTO STOP green when on and gates +10s (greyed when off). SET opens match/prefix config. Fleet shuttle/jog grey out during playback (like the decks). Auto-stop countdown runs while recording; +10s extends it. Open: exact clip-filename composition (prefix + match + take) and whether FMS supplies the auto-stop duration when armed.
+  Draft 3. Clip selector: TC master is the source of truth (extra files on other decks are ignored). Files expand to a tag tree — <b>current/recording file expanded by default</b>, history collapsed. Tags sorted newest→oldest. Preset buttons (≤8 chars) capture the current TC + label + filename into the current file. <b>Double-click a label</b> to edit in place (≤16 chars). <b>Click a tag</b> to load file+TC, ready to play (PLAY stays on Fleet Control). Tagging during review attaches to the file being reviewed.
 </div>
 
 <!-- ===== FLEET SETTINGS (MENU) MODAL ===== -->
@@ -315,9 +327,9 @@
 <script>
 // ---- Fleet state (mock) ----
 const fleet = {
-  status: 'rec',            // rec | play | stop
+  status: 'stop',           // rec | play | stop — starts stopped so tag-load is demoable; press REC for the live scenario
   fmsArmed: true,
-  autoStop: true, // shown enabled for the demo; toggle off to see +10s grey out
+  autoStop: true,           // shown enabled for the demo; toggle off to see +10s grey out
   speed: '1x',
   elapsedSec: 83,
   budgetSec: 150,           // 02:30 auto-stop default
@@ -325,35 +337,162 @@ const fleet = {
   decksReady: 4, decksTotal: 4,
   prefix: 'Qualification',
   matchNumber: 12,
+  ready: null,              // { file, tc } loaded & ready to play
 };
 const KEYFRAME_FRAMES = 60;
 
+// ---- Clip selector data (TC master = source of truth) ----
+const PRESET_MAX = 8;    // preset button label cap (fits a row of six)
+const LABEL_MAX = 16;    // editable tag label cap
+const presets = ['Penalty','Score','Defense','Offense','Crazy','Notable'];
+
 const clips = [
-  { name:'Qualification_12_Take1', match:'M12', start:'07:41:02:00', dur:'02:31', decks:'4/4', current:true },
-  { name:'Qualification_11_Take1', match:'M11', start:'07:36:10:00', dur:'02:29', decks:'4/4' },
-  { name:'Qualification_10_Take1', match:'M10', start:'07:31:04:00', dur:'02:30', decks:'3/4', degraded:true },
-  { name:'Qualification_09_Take1', match:'M09', start:'07:26:02:00', dur:'02:31', decks:'4/4' },
-  { name:'Practice_A',             match:'—',   start:'07:10:00:00', dur:'05:00', decks:'4/4' },
+  { name:'Qualification_12_Take1', match:'M12', start:'07:41:02:00', dur:'02:31', decks:'4/4', current:true, expanded:true,
+    tags:[ {tc:'07:42:10:05', label:'Penalty'}, {tc:'07:41:30:00', label:'Score'}, {tc:'07:41:05:22', label:'Crazy'} ] },
+  { name:'Qualification_11_Take1', match:'M11', start:'07:36:10:00', dur:'02:29', decks:'4/4', expanded:false,
+    tags:[ {tc:'07:37:15:00', label:'Defense'} ] },
+  { name:'Qualification_10_Take1', match:'M10', start:'07:31:04:00', dur:'02:30', decks:'3/4', degraded:true, expanded:false,
+    tags:[ {tc:'07:32:00:00', label:'Notable'} ] },
+  { name:'Qualification_09_Take1', match:'M09', start:'07:26:02:00', dur:'02:31', decks:'4/4', expanded:false, tags:[] },
+  { name:'Practice_A',             match:'—',   start:'07:10:00:00', dur:'05:00', decks:'4/4', expanded:false, tags:[] },
 ];
 
 const fmtTc = t => t.map(n=>String(n).padStart(2,'0')).join(':');
 const fmtSec = s => String(Math.floor(Math.max(0,s)/60)).padStart(2,'0') + ':' + String(Math.max(0,s)%60).padStart(2,'0');
+function tcToFrames(tc){ const p = tc.split(':').map(Number); return ((p[0]*3600 + p[1]*60 + p[2]) * 60) + p[3]; }
+function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// ---- Preset tag buttons ----
+function renderPresets(){
+  const el = document.getElementById('csTags');
+  el.innerHTML = presets.map(p => {
+    const t = p.slice(0, PRESET_MAX);
+    return `<div class="tag-btn" data-preset="${escapeHtml(t)}" title="${escapeHtml(p)}">${escapeHtml(t)}</div>`;
+  }).join('');
+  el.querySelectorAll('.tag-btn').forEach(b => b.addEventListener('click', () => addTag(b.dataset.preset)));
+}
+
+function addTag(label){
+  const clip = clips.find(c => c.current) || clips[0];
+  clip.tags = clip.tags || [];
+  clip.tags.push({ tc: fmtTc(fleet.tc), label: label.slice(0, LABEL_MAX) });  // current TC + preset label
+  clip.expanded = true;
+  renderClips();
+}
+
+// ---- Tag tree ----
+function isLoaded(clip, tag){ return !!(fleet.ready && fleet.ready.file === clip.name && fleet.ready.tc === tag.tc); }
+
+function loadTag(clip, tag){
+  if (fleet.status === 'rec') return;                 // no load/seek while recording
+  clips.forEach(c => c.current = (c === clip));
+  clip.expanded = true;
+  fleet.ready = { file: clip.name, tc: tag.tc };
+  fleet.tc = tag.tc.split(':').map(Number);            // show loaded position on the LCD
+  if (fleet.status === 'play') fleet.status = 'stop';
+  renderClips(); renderFleet(); renderReady();
+}
+
+function startLabelEdit(labelEl, clip, tag){
+  const original = tag.label;
+  const input = document.createElement('input');
+  input.value = original;
+  input.maxLength = LABEL_MAX;
+  labelEl.classList.add('editing');
+  labelEl.textContent = '';
+  labelEl.appendChild(input);
+  input.focus(); input.select();
+  let done = false;
+  const commit = () => { if (done) return; done = true; tag.label = (input.value || '').slice(0, LABEL_MAX) || original; renderClips(); };
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') commit();
+    else if (e.key === 'Escape') { done = true; renderClips(); }
+  });
+  input.addEventListener('blur', commit);
+}
+
+function wireTag(row, clip, tag){
+  const labelEl = row.querySelector('.cs-tag-label');
+  let clickTimer = null;
+  row.addEventListener('click', e => {
+    if (labelEl.contains(e.target)) return;            // label handled separately
+    loadTag(clip, tag);
+  });
+  labelEl.addEventListener('click', e => {
+    e.stopPropagation();
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(() => loadTag(clip, tag), 220);   // single click loads (deferred)
+  });
+  labelEl.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    clearTimeout(clickTimer);
+    startLabelEdit(labelEl, clip, tag);
+  });
+}
+
+function renderReady(){
+  const el = document.getElementById('csReady');
+  if (fleet.ready) {
+    el.classList.add('show');
+    el.innerHTML = `READY TO PLAY · <span class="rt">${escapeHtml(fleet.ready.file)}</span> @ <span class="rt">${fleet.ready.tc}</span> — press PLAY on Fleet Control`;
+  } else {
+    el.classList.remove('show');
+  }
+}
 
 function renderClips(){
   const list = document.getElementById('csList');
-  list.innerHTML = clips.map((c,i) => `
-    <div class="cs-clip ${c.current?'current':''}" data-clip="${i}">
-      <span class="cs-name">${c.current?'▶ ':''}${c.name}</span>
-      <span class="cs-meta">${c.match} · ${c.start} · ${c.dur} · ${c.decks}${c.degraded?' ⚠':''}</span>
-      ${c.current?'<span class="cs-current-tag">CURRENT</span>':''}
-      ${c.degraded?'<span class="cs-degraded">DEGRADED</span>':''}
-    </div>`).join('');
-  list.querySelectorAll('.cs-clip').forEach(el => {
-    el.addEventListener('click', () => {
-      clips.forEach((c,j) => c.current = (j === +el.dataset.clip));
-      renderClips();
-    });
+  list.innerHTML = '';
+  clips.forEach((clip, ci) => {
+    const tags = [...(clip.tags || [])].sort((a,b) => tcToFrames(b.tc) - tcToFrames(a.tc));  // newest first
+    const expanded = !!clip.expanded;
+    const node = document.createElement('div');
+    node.className = 'cs-node' + (clip.current ? ' current' : '');
+    node.innerHTML = `
+      <div class="cs-head">
+        <span class="cs-toggle" data-toggle="${ci}" title="${expanded ? 'collapse' : 'expand'}">${expanded ? '▼' : '▶'}</span>
+        <span class="cs-head-main" data-select="${ci}" title="make current">
+          <span class="cs-name">${escapeHtml(clip.name)}</span>
+          <span class="cs-meta">${clip.match} · ${clip.start} · ${clip.dur} · ${clip.decks}</span>
+          ${clip.current ? '<span class="cs-badge cs-current-tag">CURRENT</span>' : ''}
+          ${clip.degraded ? '<span class="cs-badge cs-degraded">DEGRADED</span>' : ''}
+          <span class="cs-tagcount" title="tags">${tags.length}</span>
+        </span>
+      </div>`;
+    if (expanded) {
+      const wrap = document.createElement('div');
+      wrap.className = 'cs-tagwrap';
+      if (!tags.length) {
+        wrap.innerHTML = '<div class="cs-tag" style="cursor:default;color:#5a5a66;border-style:dashed">no tags yet</div>';
+      } else {
+        tags.forEach(tag => {
+          const loaded = isLoaded(clip, tag);
+          const row = document.createElement('div');
+          row.className = 'cs-tag' + (loaded ? ' loaded' : '');
+          row.innerHTML = `
+            <span class="cs-tag-tc">${tag.tc}</span>
+            <span class="cs-tag-label" title="double-click to edit">${escapeHtml(tag.label)}</span>
+            <span class="cs-tag-hint">${loaded ? 'READY' : 'load'}</span>`;
+          wrap.appendChild(row);
+          wireTag(row, clip, tag);
+        });
+      }
+      node.appendChild(wrap);
+    }
+    list.appendChild(node);
   });
+  list.querySelectorAll('[data-toggle]').forEach(el => el.addEventListener('click', e => {
+    e.stopPropagation();
+    const ci = +el.dataset.toggle;
+    clips[ci].expanded = !clips[ci].expanded;
+    renderClips();
+  }));
+  list.querySelectorAll('[data-select]').forEach(el => el.addEventListener('click', () => {
+    const ci = +el.dataset.select;
+    clips.forEach((c,j) => c.current = (j === ci));
+    clips[ci].expanded = true;
+    renderClips();
+  }));
 }
 
 function renderFleet(){
@@ -512,8 +651,10 @@ setInterval(() => {
   }
 }, 1000);
 
+renderPresets();
 renderClips();
 renderFleet();
+renderReady();
 </script>
 </body>
 </html>
