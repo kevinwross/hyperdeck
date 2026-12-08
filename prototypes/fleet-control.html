@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperDeck Fleet Controller — Top Zone Prototype</title>
+<style>
+  :root {
+    --bg: #16161a;
+    --panel-edge: #3a3a42;
+    --lcd-bg: #05121d;
+    --lcd-edge: #1d3c55;
+    --lcd-text: #d9f1ff;
+    --lcd-dim: #6fb6d9;
+    --green: #43d17a;
+    --yellow: #e8c33f;
+    --red: #e8564f;
+    --txt: #d6d6de;
+    --txt-dim: #8b8b96;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px 22px 40px; background: var(--bg); color: var(--txt); font-family: "Segoe UI", system-ui, sans-serif; }
+  header h1 { font-size: 19px; margin: 0 0 4px; font-weight: 600; }
+  header p { margin: 0 0 16px; color: var(--txt-dim); font-size: 12.5px; line-height: 1.5; }
+
+  .topzone { display: grid; grid-template-columns: minmax(560px, 1.25fr) 1fr; gap: 16px; align-items: stretch; }
+
+  /* ===== Fleet Control card ===== */
+  .fleet-control {
+    display: flex; gap: 14px; align-items: stretch;
+    background: linear-gradient(180deg, #26262c, #1d1d22);
+    border: 1px solid var(--panel-edge); border-radius: 10px;
+    padding: 14px 16px; box-shadow: 0 3px 10px rgba(0,0,0,0.45);
+    position: relative;
+  }
+  .fleet-control::before {
+    content: "FLEET CONTROL"; position: absolute; top: -9px; left: 14px;
+    background: var(--bg); padding: 0 8px; font-size: 9.5px; letter-spacing: 2px; color: #7f8ea3;
+  }
+
+  .fc-buttons { display: grid; grid-template-columns: repeat(2, 76px); gap: 8px; align-content: center; }
+  .fcbtn {
+    background: linear-gradient(180deg, #3b3b42, #2d2d33); border: 1px solid #4b4b54; border-radius: 6px;
+    color: #cfcfd8; font-size: 11px; padding: 11px 2px; cursor: pointer; text-align: center; user-select: none;
+    transition: background .12s, border-color .12s; letter-spacing: .3px;
+  }
+  .fcbtn:hover { border-color: #62626c; }
+  .fcbtn.rec-active { background: #5a2a28; border-color: var(--red); color: #ffb4ae; }
+  .fcbtn.play-active, .fcbtn.stop-active { background: #2a4d38; border-color: var(--green); color: #a9ecc4; }
+  .fcbtn.autostop-active { background: #2a4d38; border-color: var(--green); color: #a9ecc4; }
+  .fcbtn.armed { background: #1d4a6e; border-color: #4a9cc9; color: #bfe9ff; }
+  .fcbtn.disabled { opacity: 0.3; cursor: not-allowed; }
+  .fcbtn .sub { display: block; font-size: 8.5px; color: #8b8b96; margin-top: 2px; letter-spacing: 0; }
+  .fcbtn.armed .sub, .fcbtn.autostop-active .sub { color: #9fd4ee; }
+
+  .fc-lcd-zone { flex: 1; display: flex; flex-direction: column; gap: 9px; min-width: 250px; }
+  .fc-lcd {
+    background: var(--lcd-bg); border: 1px solid var(--lcd-edge); border-radius: 6px;
+    padding: 9px 14px 11px; margin: 0 6px; box-shadow: inset 0 0 18px rgba(20,80,120,0.18);
+  }
+  .fc-row1 { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--lcd-dim); }
+  .fc-match { color: #9fd8f0; font-weight: 600; }
+  .fc-row2 { display: flex; align-items: baseline; justify-content: space-between; margin: 5px 0; }
+  .fc-status { font-size: 21px; font-weight: 700; letter-spacing: 1px; }
+  .fc-status.rec { color: #ff8d85; }
+  .fc-status.play { color: #8dffb0; }
+  .fc-status.stop { color: #cfd8de; }
+  .fc-tc { font-family: Consolas, monospace; font-size: 23px; letter-spacing: 2px; color: var(--lcd-text); text-shadow: 0 0 12px rgba(90,180,230,0.35); }
+  .fc-row3 { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--lcd-dim); margin-top: 2px; }
+  .fc-fms { padding: 1px 7px; border-radius: 8px; border: 1px solid #2a5a7a; color: #7fb8d8; }
+  .fc-fms.armed { border-color: #4a9cc9; color: #aee6ff; background: rgba(40,110,160,0.25); }
+  .fc-row4 { display: flex; justify-content: space-between; align-items: center; font-size: 11px; margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(60,120,160,0.25); }
+  .fc-autostop-group { display: inline-flex; align-items: baseline; gap: 8px; }
+  .fc-autostop { color: #6f7f8d; letter-spacing: .5px; }
+  .fc-autostop.on { color: #8dffb0; }
+  .fc-countdown { font-family: Consolas, monospace; font-size: 14px; color: #ffd98e; letter-spacing: 1px; }
+
+  .fc-transport { display: flex; flex-direction: column; gap: 8px; }
+  .fc-transport.disabled { opacity: 0.35; pointer-events: none; }
+  .ctl-label { font-size: 9.5px; color: var(--txt-dim); text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 3px; display: flex; justify-content: space-between; }
+  .ctl-label .val { color: #aab; text-transform: none; letter-spacing: 0; }
+  .track { height: 20px; background: #101014; border: 1px solid #34343c; border-radius: 10px; position: relative; cursor: pointer; }
+  .track .fillbar { position: absolute; top:0; bottom:0; left:0; background: rgba(96,165,250,0.25); border-radius: 10px 0 0 10px; }
+  .handle { position: absolute; top: 50%; width: 16px; height: 16px; background: #60a5fa; border-radius: 50%; transform: translate(-50%, -50%); cursor: grab; box-shadow: 0 0 6px rgba(96,165,250,0.6); }
+  .handle:active { cursor: grabbing; }
+  .jog-track .handle { background: #a78bfa; box-shadow: 0 0 6px rgba(167,139,250,0.6); }
+  .jog-track .handle.centering { transition: left 0.3s ease-out; }
+  .jog-track { cursor: ew-resize; }
+  .jog-hints { display: flex; justify-content: center; gap: 64px; font-size: 9.5px; color: #7f8ea3; margin: 1px 0 3px; letter-spacing: 2px; user-select: none; }
+
+  .fc-right { display: flex; flex-direction: column; align-items: center; gap: 7px; width: 100px; }
+  .status-light { width: 42px; height: 42px; border-radius: 9px; border: 1px solid #0006; display: flex; align-items: center; justify-content: center; font-size: 21px; font-weight: 700; color: rgba(0,0,0,0.5); text-shadow: 0 1px 1px rgba(255,255,255,0.18); }
+  .status-light.ok { background: var(--green); box-shadow: 0 0 12px rgba(67,209,122,0.55); }
+  .status-light.warn { background: var(--yellow); box-shadow: 0 0 12px rgba(232,195,63,0.55); }
+  .status-light.err { background: var(--red); box-shadow: 0 0 12px rgba(232,86,79,0.6); }
+  .fc-health-text { font-size: 10px; color: var(--txt-dim); text-align: center; line-height: 1.3; }
+  .fc-speed-label { font-size: 9px; letter-spacing: 1.5px; color: var(--txt-dim); margin-top: auto; }
+  .fc-speeds { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; width: 100%; }
+  .spd { background: #2a2a32; border: 1px solid #44444e; color: #9a9aa6; border-radius: 4px; font-size: 11px; padding: 6px 0; cursor: pointer; text-align: center; }
+  .spd:hover { border-color: #5a5a66; }
+  .spd.active { background: #1d5c8c; border-color: #4a9cc9; color: #eaf7ff; }
+
+  /* ===== Clip selector ===== */
+  .clip-selector {
+    background: linear-gradient(180deg, #26262c, #1d1d22); border: 1px solid var(--panel-edge);
+    border-radius: 10px; padding: 12px 14px; box-shadow: 0 3px 10px rgba(0,0,0,0.45);
+    display: flex; flex-direction: column; gap: 10px; position: relative;
+  }
+  .clip-selector::before { content: "CLIP SELECTOR · TC MASTER SOURCE"; position: absolute; top: -9px; left: 14px; background: var(--bg); padding: 0 8px; font-size: 9.5px; letter-spacing: 2px; color: #7f8ea3; }
+  .cs-tags { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  .tag-btn { background: #2a2a32; border: 1px solid #44444e; border-radius: 6px; color: #c5c5d0; font-size: 10.5px; padding: 9px 2px; cursor: pointer; text-align: center; user-select: none; }
+  .tag-btn:hover { border-color: #5a5a66; }
+  .tag-btn:active { background: #3a3a44; }
+  .cs-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 230px; }
+  .cs-clip { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #1c1c22; border: 1px solid #303038; border-radius: 6px; padding: 8px 10px; cursor: pointer; font-size: 11.5px; }
+  .cs-clip:hover { border-color: #4a4a56; }
+  .cs-clip.current { border-color: #4a9cc9; background: #16222e; }
+  .cs-name { color: var(--txt); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cs-clip.current .cs-name { color: #bfe9ff; }
+  .cs-meta { color: var(--txt-dim); font-size: 10px; white-space: nowrap; }
+  .cs-degraded { color: var(--yellow); font-size: 9.5px; border: 1px solid #6a5a20; border-radius: 6px; padding: 0 5px; }
+  .cs-current-tag { font-size: 9px; color: #7fd8a8; border: 1px solid #2a5a40; border-radius: 6px; padding: 0 5px; }
+
+  .note { margin-top: 18px; font-size: 11px; color: var(--txt-dim); line-height: 1.6; border-top: 1px solid #2c2c34; padding-top: 12px; }
+  .deck-zone-hint { margin-top: 16px; border: 1px dashed #45454e; border-radius: 10px; padding: 12px 16px; color: var(--txt-dim); font-size: 12px; text-align: center; }
+
+  /* ===== Modals ===== */
+  .modal-back { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: center; justify-content: center; z-index: 50; }
+  .modal-back.show { display: flex; }
+  .modal { background: #232329; border: 1px solid #4a4a54; border-radius: 10px; padding: 20px 22px; width: 380px; box-shadow: 0 8px 30px rgba(0,0,0,0.6); max-height: 86vh; overflow-y: auto; }
+  .modal h2 { margin: 0 0 4px; font-size: 15px; }
+  .modal .subtitle { font-size: 10.5px; color: var(--txt-dim); margin-bottom: 14px; }
+  .modal fieldset { border: 1px solid #3a3a44; border-radius: 6px; padding: 10px 12px; margin: 0 0 12px; }
+  .modal legend { font-size: 10px; letter-spacing: 1px; color: #8b9bb0; padding: 0 6px; }
+  .modal label { display: block; font-size: 11px; color: var(--txt-dim); margin: 8px 0 3px; }
+  .modal input, .modal select { width: 100%; background: #17171c; border: 1px solid #3c3c46; color: var(--txt); border-radius: 5px; padding: 7px 9px; font-size: 12.5px; }
+  .modal .row { display: flex; gap: 10px; }
+  .modal .row > div { flex: 1; }
+  .modal .hint { font-size: 10px; color: #6f6f7a; margin-top: 3px; }
+  .modal .preview { font-size: 11px; color: #9fd4ee; background: #17171c; border: 1px solid #3c3c46; border-radius: 5px; padding: 7px 9px; margin-top: 8px; font-family: Consolas, monospace; }
+  .modal .actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 16px; }
+  .modal button { background: #3b3b44; border: 1px solid #55555f; color: var(--txt); border-radius: 6px; padding: 7px 16px; font-size: 12px; cursor: pointer; }
+  .modal button.primary { background: #1d5c8c; border-color: #4a9cc9; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>HyperDeck Fleet Controller — Top Zone Prototype (draft 2)</h1>
+  <p><b>Fleet Control</b> now mirrors the deck cards: status light top-right, fleet-wide shuttle + jog beneath the time display, auto-stop countdown on the LCD. <b>AUTO STOP</b> gates <b>+10s</b>; <b>SET</b> configures match number + filename prefix. Deck cards continue below.</p>
+</header>
+
+<div class="topzone">
+  <!-- ===== FLEET CONTROL ===== -->
+  <div class="fleet-control">
+    <div class="fc-buttons">
+      <div class="fcbtn rec-active" id="btnRec" data-act="rec">● REC<span class="sub">record all</span></div>
+      <div class="fcbtn" data-act="stop">■ STOP<span class="sub">stop all</span></div>
+      <div class="fcbtn" data-act="play">▶ PLAY<span class="sub">play all</span></div>
+      <div class="fcbtn" id="btnAutoStop" data-act="autostop">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
+      <div class="fcbtn disabled" id="btnAdd10" data-act="add10">+10s<span class="sub">extend</span></div>
+      <div class="fcbtn armed" id="btnFms" data-act="fms">FMS<span class="sub" id="fmsSub">armed</span></div>
+      <div class="fcbtn" data-act="menu">MENU<span class="sub">event / FMS</span></div>
+      <div class="fcbtn" data-act="set">SET<span class="sub">match / prefix</span></div>
+    </div>
+
+    <div class="fc-lcd-zone">
+      <div class="fc-lcd">
+        <div class="fc-row1">
+          <span class="fc-event" id="fcEvent">EVENT: Riverside Regional</span>
+          <span class="fc-match" id="fcMatch">MATCH 12</span>
+        </div>
+        <div class="fc-row2">
+          <span class="fc-status rec" id="fcStatus">● REC</span>
+          <span class="fc-tc" id="fcTc">07:54:16:40</span>
+        </div>
+        <div class="fc-row3">
+          <span id="fcElapsed">elapsed 01:23 / 02:30</span>
+          <span id="fcDecks">4/4 decks</span>
+        </div>
+        <div class="fc-row4">
+          <span class="fc-autostop-group">
+            <span class="fc-autostop" id="fcAutoStopLabel">AUTO STOP · off</span>
+            <span class="fc-countdown" id="fcCountdown"></span>
+          </span>
+          <span class="fc-fms armed" id="fcFms">FMS ARMED</span>
+        </div>
+      </div>
+
+      <div class="fc-transport" id="fcTransport">
+        <div>
+          <div class="ctl-label"><span>Shuttle · fleet</span><span class="val" data-shuttle-val>34%</span></div>
+          <div class="track" data-act="shuttle"><div class="fillbar" style="width:34%"></div><div class="handle" style="left:34%"></div></div>
+        </div>
+        <div>
+          <div class="ctl-label"><span>Jog · fleet <span style="opacity:.6">(scroll)</span></span><span class="val" data-jog-val>0 fr</span></div>
+          <div class="jog-hints"><span>&lt;&lt;&lt;</span><span>&gt;&gt;&gt;</span></div>
+          <div class="track jog-track" data-act="jog"><div class="handle" style="left:50%"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fc-right">
+      <div class="status-light ok" id="fcHealth">✓</div>
+      <div class="fc-health-text" id="fcHealthText">4/4 ready</div>
+      <div class="fc-speed-label">SPEED · FLEET</div>
+      <div class="fc-speeds">
+        <div class="spd" data-speed="¼x">¼x</div>
+        <div class="spd" data-speed="½x">½x</div>
+        <div class="spd active" data-speed="1x">1x</div>
+        <div class="spd" data-speed="2x">2x</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CLIP SELECTOR ===== -->
+  <div class="clip-selector">
+    <div class="cs-tags">
+      <div class="tag-btn">Penalty</div>
+      <div class="tag-btn">Score</div>
+      <div class="tag-btn">Defense</div>
+      <div class="tag-btn">Offense</div>
+      <div class="tag-btn">Crazy</div>
+      <div class="tag-btn">Notable</div>
+    </div>
+    <div class="cs-list" id="csList"></div>
+  </div>
+</div>
+
+<div class="deck-zone-hint">
+  ↓ DECK CARDS (bottom zone — one per HyperDeck, unchanged) ↓
+</div>
+
+<div class="note">
+  Draft 2 for discussion. AUTO STOP green when on and gates +10s (greyed when off). SET opens match/prefix config. Fleet shuttle/jog grey out during playback (like the decks). Auto-stop countdown runs while recording; +10s extends it. Open: exact clip-filename composition (prefix + match + take) and whether FMS supplies the auto-stop duration when armed.
+</div>
+
+<!-- ===== FLEET SETTINGS (MENU) MODAL ===== -->
+<div class="modal-back" id="menuBack">
+  <div class="modal">
+    <h2>Fleet Settings</h2>
+    <div class="subtitle">Event, recording and FMS configuration (saved to the controller profile)</div>
+    <fieldset>
+      <legend>EVENT &amp; RECORDING</legend>
+      <label>Event name</label>
+      <input id="fEvent" value="Riverside Regional">
+      <div class="row">
+        <div>
+          <label>Auto-stop duration (default)</label>
+          <input id="fDuration" value="02:30">
+          <div class="hint">blank = record until manual stop</div>
+        </div>
+        <div>
+          <label>Match number</label>
+          <input id="fMatch" value="12">
+          <div class="hint">auto-increments; FMS sets it when armed</div>
+        </div>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>FMS CONNECTION</legend>
+      <div class="row">
+        <div><label>FMS API host</label><input id="fFmsHost" value="192.168.10.5"></div>
+        <div><label>API key</label><input id="fFmsKey" type="password" value="••••••••"></div>
+      </div>
+      <label style="margin-top:8px">On connection failure</label>
+      <select id="fFailover">
+        <option>Revert to manual control (default)</option>
+        <option>Retry automatically</option>
+        <option>Alarm + hold last state</option>
+      </select>
+      <label style="margin-top:8px">FMS post-roll (seconds)</label>
+      <input id="fPostRoll" value="10" style="width:110px">
+      <div class="hint">When FMS signals stop, recording continues for this long before stopping — it re-arms the auto-stop countdown rather than halting instantly.</div>
+      <div class="hint">When FMS is enabled it controls recording start <b>and</b> stop; auto-stop duration above is the manual/fallback default. Stored locally — see security note in the plan.</div>
+    </fieldset>
+    <div class="actions">
+      <button onclick="closeModal('menuBack')">Cancel</button>
+      <button class="primary" onclick="closeModal('menuBack')">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== SET (MATCH / PREFIX) MODAL ===== -->
+<div class="modal-back" id="setBack">
+  <div class="modal">
+    <h2>Match &amp; Filename</h2>
+    <div class="subtitle">Normally the match number auto-increments; FMS sets it when armed. Use this to override.</div>
+    <fieldset>
+      <legend>FILENAME PREFIX</legend>
+      <label>Round / prefix</label>
+      <input id="setPrefix" list="prefixList" value="Qualification">
+      <datalist id="prefixList">
+        <option>Qualification</option>
+        <option>Elimination</option>
+        <option>Semi final</option>
+        <option>Final</option>
+      </datalist>
+      <div class="hint">Pick a known round or type a new string — wording varies by event.</div>
+      <div class="row" style="margin-top:8px">
+        <div>
+          <label>Match number</label>
+          <input id="setMatch" type="number" value="12" min="1">
+        </div>
+      </div>
+      <div class="preview" id="setPreview">Clip files: Qualification_12_…</div>
+    </fieldset>
+    <div class="actions">
+      <button onclick="closeModal('setBack')">Cancel</button>
+      <button class="primary" onclick="saveSet()">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ---- Fleet state (mock) ----
+const fleet = {
+  status: 'rec',            // rec | play | stop
+  fmsArmed: true,
+  autoStop: true, // shown enabled for the demo; toggle off to see +10s grey out
+  speed: '1x',
+  elapsedSec: 83,
+  budgetSec: 150,           // 02:30 auto-stop default
+  tc: [7,54,16,40],
+  decksReady: 4, decksTotal: 4,
+  prefix: 'Qualification',
+  matchNumber: 12,
+};
+const KEYFRAME_FRAMES = 60;
+
+const clips = [
+  { name:'Qualification_12_Take1', match:'M12', start:'07:41:02:00', dur:'02:31', decks:'4/4', current:true },
+  { name:'Qualification_11_Take1', match:'M11', start:'07:36:10:00', dur:'02:29', decks:'4/4' },
+  { name:'Qualification_10_Take1', match:'M10', start:'07:31:04:00', dur:'02:30', decks:'3/4', degraded:true },
+  { name:'Qualification_09_Take1', match:'M09', start:'07:26:02:00', dur:'02:31', decks:'4/4' },
+  { name:'Practice_A',             match:'—',   start:'07:10:00:00', dur:'05:00', decks:'4/4' },
+];
+
+const fmtTc = t => t.map(n=>String(n).padStart(2,'0')).join(':');
+const fmtSec = s => String(Math.floor(Math.max(0,s)/60)).padStart(2,'0') + ':' + String(Math.max(0,s)%60).padStart(2,'0');
+
+function renderClips(){
+  const list = document.getElementById('csList');
+  list.innerHTML = clips.map((c,i) => `
+    <div class="cs-clip ${c.current?'current':''}" data-clip="${i}">
+      <span class="cs-name">${c.current?'▶ ':''}${c.name}</span>
+      <span class="cs-meta">${c.match} · ${c.start} · ${c.dur} · ${c.decks}${c.degraded?' ⚠':''}</span>
+      ${c.current?'<span class="cs-current-tag">CURRENT</span>':''}
+      ${c.degraded?'<span class="cs-degraded">DEGRADED</span>':''}
+    </div>`).join('');
+  list.querySelectorAll('.cs-clip').forEach(el => {
+    el.addEventListener('click', () => {
+      clips.forEach((c,j) => c.current = (j === +el.dataset.clip));
+      renderClips();
+    });
+  });
+}
+
+function renderFleet(){
+  const st = document.getElementById('fcStatus');
+  st.className = 'fc-status ' + fleet.status;
+  st.textContent = fleet.status==='rec' ? '● REC' : fleet.status==='play' ? '▶ PLAY' : '■ STOP';
+  document.getElementById('fcTc').textContent = fmtTc(fleet.tc);
+  document.getElementById('fcElapsed').textContent = fleet.budgetSec
+    ? `elapsed ${fmtSec(fleet.elapsedSec)} / ${fmtSec(fleet.budgetSec)}`
+    : `elapsed ${fmtSec(fleet.elapsedSec)} (manual)`;
+  const fms = document.getElementById('fcFms');
+  fms.className = 'fc-fms ' + (fleet.fmsArmed ? 'armed' : '');
+  fms.textContent = fleet.fmsArmed ? 'FMS ARMED' : 'FMS OFF';
+  document.getElementById('fcDecks').textContent = `${fleet.decksReady}/${fleet.decksTotal} decks`;
+  document.getElementById('fcMatch').textContent = 'MATCH ' + fleet.matchNumber;
+
+  // REC button state
+  document.getElementById('btnRec').className = 'fcbtn' + (fleet.status==='rec' ? ' rec-active' : '');
+  // FMS button
+  document.getElementById('btnFms').className = 'fcbtn' + (fleet.fmsArmed ? ' armed' : '');
+  document.getElementById('fmsSub').textContent = fleet.fmsArmed ? 'armed' : 'off';
+  // AUTO STOP button (green when on) + gates +10s
+  document.getElementById('btnAutoStop').className = 'fcbtn' + (fleet.autoStop ? ' autostop-active' : '');
+  document.getElementById('autoStopSub').textContent = fleet.autoStop ? 'on' : 'off';
+  document.getElementById('btnAdd10').className = 'fcbtn' + (fleet.autoStop ? '' : ' disabled');
+  // LCD auto-stop row + countdown
+  const lbl = document.getElementById('fcAutoStopLabel');
+  const cd = document.getElementById('fcCountdown');
+  if (fleet.autoStop && fleet.budgetSec) {
+    lbl.className = 'fc-autostop on';
+    lbl.textContent = 'AUTO STOP';
+    cd.textContent = fmtSec(fleet.budgetSec - fleet.elapsedSec);
+  } else {
+    lbl.className = 'fc-autostop';
+    lbl.textContent = 'AUTO STOP · off';
+    cd.textContent = '';
+  }
+  // Fleet shuttle/jog grey out during playback
+  document.getElementById('fcTransport').className = 'fc-transport' + (fleet.status==='play' ? ' disabled' : '');
+  // Fleet health light (top-right)
+  const hl = document.getElementById('fcHealth');
+  const ht = document.getElementById('fcHealthText');
+  if (fleet.decksReady === fleet.decksTotal) { hl.className='status-light ok'; hl.textContent='✓'; ht.textContent=`${fleet.decksReady}/${fleet.decksTotal} ready`; }
+  else if (fleet.decksReady >= fleet.decksTotal - 1) { hl.className='status-light warn'; hl.textContent='⚠'; ht.textContent=`${fleet.decksReady}/${fleet.decksTotal} — check`; }
+  else { hl.className='status-light err'; hl.textContent='✕'; ht.textContent=`${fleet.decksReady}/${fleet.decksTotal} — issues`; }
+}
+
+// ---- Fleet Control buttons ----
+document.querySelectorAll('.fcbtn').forEach(b => {
+  b.addEventListener('click', () => {
+    const act = b.dataset.act;
+    if (act === 'menu') { openModal('menuBack'); return; }
+    if (act === 'set')  { openSetModal(); return; }
+    if (act === 'rec')   { fleet.status = fleet.status==='rec' ? 'stop' : 'rec'; if (fleet.status==='rec') fleet.elapsedSec = 0; }
+    else if (act === 'stop') { fleet.status = 'stop'; }
+    else if (act === 'play') { fleet.status = 'play'; }
+    else if (act === 'autostop') { fleet.autoStop = !fleet.autoStop; }
+    else if (act === 'add10') { if (fleet.autoStop) { fleet.budgetSec += 10; } }  // only when auto-stop on
+    else if (act === 'fms') { fleet.fmsArmed = !fleet.fmsArmed; }
+    renderFleet();
+  });
+});
+document.querySelectorAll('.fc-speeds .spd').forEach(b => {
+  b.addEventListener('click', () => {
+    fleet.speed = b.dataset.speed;
+    document.querySelectorAll('.fc-speeds .spd').forEach(x => x.classList.toggle('active', x === b));
+  });
+});
+
+// ---- Fleet shuttle (absolute drag) ----
+(function(){
+  const track = document.querySelector('.fleet-control [data-act="shuttle"]');
+  const val = document.querySelector('.fleet-control [data-shuttle-val]');
+  const set = (clientX) => {
+    const r = track.getBoundingClientRect();
+    let p = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+    track.querySelector('.fillbar').style.width = (p*100)+'%';
+    track.querySelector('.handle').style.left = (p*100)+'%';
+    val.textContent = Math.round(p*100)+'%';
+  };
+  track.addEventListener('pointerdown', e => {
+    set(e.clientX);
+    const move = ev => set(ev.clientX);
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  });
+})();
+
+// ---- Fleet jog (self-centering drag + asymmetric wheel) ----
+(function(){
+  const track = document.querySelector('.fleet-control [data-act="jog"]');
+  const handle = track.querySelector('.handle');
+  const val = document.querySelector('.fleet-control [data-jog-val]');
+  let off = 0;
+  const upd = () => { val.textContent = (off>=0?'+':'') + off + ' fr'; };
+  const recenter = (d) => { clearTimeout(handle._rc); handle._rc = setTimeout(() => { handle.classList.add('centering'); handle.style.left='50%'; }, d||0); };
+  track.addEventListener('wheel', e => {
+    e.preventDefault();
+    const fwd = e.deltaY < 0;
+    off += fwd ? 1 : -KEYFRAME_FRAMES;
+    upd();
+    handle.classList.remove('centering');
+    handle.style.left = (fwd ? 56 : 44) + '%';
+    recenter(90);
+  }, { passive:false });
+  track.addEventListener('pointerdown', e => {
+    handle.classList.remove('centering'); clearTimeout(handle._rc);
+    let lastX = e.clientX;
+    const move = ev => { off += ev.clientX - lastX; lastX = ev.clientX; upd();
+      const r = track.getBoundingClientRect();
+      handle.style.left = Math.max(3, Math.min(97, ((ev.clientX - r.left)/r.width)*100)) + '%'; };
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); recenter(0); };
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  });
+})();
+
+// ---- Modals ----
+function openModal(id){ document.getElementById(id).classList.add('show'); }
+function closeModal(id){ document.getElementById(id).classList.remove('show'); }
+document.querySelectorAll('.modal-back').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
+
+function openSetModal(){
+  document.getElementById('setPrefix').value = fleet.prefix;
+  document.getElementById('setMatch').value = fleet.matchNumber;
+  updateSetPreview();
+  openModal('setBack');
+}
+function updateSetPreview(){
+  const p = document.getElementById('setPrefix').value || 'Prefix';
+  const m = document.getElementById('setMatch').value || '?';
+  document.getElementById('setPreview').textContent = `Clip files: ${p}_${m}_…`;
+}
+document.getElementById('setPrefix').addEventListener('input', updateSetPreview);
+document.getElementById('setMatch').addEventListener('input', updateSetPreview);
+function saveSet(){
+  fleet.prefix = document.getElementById('setPrefix').value || 'Prefix';
+  fleet.matchNumber = parseInt(document.getElementById('setMatch').value, 10) || fleet.matchNumber;
+  renderFleet();
+  closeModal('setBack');
+}
+
+// ---- TC / elapsed tick; auto-stop countdown ----
+setInterval(() => {
+  if (fleet.status === 'rec' || fleet.status === 'play') {
+    let [h,m,s,f] = fleet.tc; f += 60;
+    while (f>=60){f-=60;s++;} while (s>=60){s-=60;m++;} while (m>=60){m-=60;h=(h+1)%24;}
+    fleet.tc = [h,m,s,f];
+    if (fleet.status === 'rec') {
+      fleet.elapsedSec++;
+      // auto-stop fires when the countdown reaches zero
+      if (fleet.autoStop && fleet.budgetSec && (fleet.budgetSec - fleet.elapsedSec) <= 0) {
+        fleet.status = 'stop';
+      }
+    }
+    renderFleet();
+  }
+}, 1000);
+
+renderClips();
+renderFleet();
+</script>
+</body>
+</html>
