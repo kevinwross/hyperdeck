@@ -20,6 +20,8 @@ All four units surveyed and reachable. (An earlier survey listed the 4th unit at
 
 ## 2. Per-unit detail (probed units)
 
+> **Snapshot notice:** the per-unit sections below are the **2026-12-06 survey**. The 2026-12-07 addendum (§1) **supersedes** their timecode-input values: verified current config is `.153` = **internal (TC master)**, `.227` / `.238` / `.151` = **external**. Where §2 shows `.153` as `external` or `.238` as `internal`, read the addendum instead.
+
 ### 192.168.10.238 — "Hyperdeck 238" (`7c2e0d193a1e`)
 - **Transport:** preview, timeline frame 1, slot sd1 (`Media`)
 - **Media:** 128 GB card, ~113.4 GB free, 18 timeline clips — 18× `HyperDeck_000N.mp4`, mostly ~2:50 long, 1080p60
@@ -66,6 +68,8 @@ All four units surveyed and reachable. (An earlier survey listed the 4th unit at
 
 Full unfiltered probe logs (this survey): `session-state/files/probe-192.168.10.{227,151,153,228}.txt`
 Reproduce any unit: `node probes/probe.js <ip>`
+
+> Note: `session-state/` is gitignored, so those raw logs are **not** in the repo. The survey facts they back are summarised in §2 and the §1 addendum.
 
 ---
 *This file describes the bench as surveyed. Update the roster table when DHCP leases change or the 4th unit is found; re-probe after any firmware update before trusting §2.*
