@@ -123,6 +123,8 @@ What we can state with confidence, and the rules that follow:
 - **Multi-deck fan-out** — four-unit fan-out recordings + TC-chain sync verified (§11); hardware-triggered fan-out (`recordbit`/`timecoderun`) still untested.
 - **Ethernet `timecode` field origin** — consistently `position − clip_start − 1`, but the exact internal reason isn't fully explained.
 - **REST keyframe pre-computation as a primary path** — proven predictable, but not yet exercised as the controller's actual positioning route (Ethernet trim remains the recommended precise path).
+- **`/clips` scoping across disks** (field round 13, 2026-12-09) — on .151 `GET /clips` returned 55 entries, matching sd1's workingset `clipCount`, but sd2 and the USB SSD hold 0 clips, so the bench cannot distinguish "enumerates all disks" from "enumerates the active disk only". Clip entries carry **no disk/volume field**, and `/media/devices/{name}` answers only `{state}`. The take's roll-time `disk` stamp and verify-time `foundOn` stamp (field round 13) are the stable pointers either way; re-probe the moment a bench disk holds clips while a different disk is active.
+- **Space-out failover to a new slot mid-recording** (field round 13) — unverified: does the deck split the recording into a second file on the next disk, or stop rolling? Testing it means filling a disk; until then the stamps record where the footage actually lives rather than assuming one disk per take.
 
 ---
 

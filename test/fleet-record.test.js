@@ -75,7 +75,40 @@ test('recordAll → stopAll happy path: gate, roll confirmation, take verified, 
   assert.ok(take.decks.every((d) => d.file && d.file.endsWith('.mp4')));
 
   const events = await eventStore.readAll('test-event');
-  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-stopped', 'take-verified']);
+  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-disk', 'take-stopped', 'take-verified']);
+});
+
+test('recordAll stamps the recording disk; verify stamps foundOn; replay restores both (field round 13)', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  for (const d of take.decks) {
+    assert.equal(d.disk.deviceName, 'sd1', 'fake /media/active names sd1');
+    assert.equal(d.disk.workingsetIndex, 0);
+    assert.equal(d.disk.volumeName, 'UNTITLED');
+  }
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  for (const d of take.decks) {
+    assert.equal(d.foundOn.deviceName, 'sd1', 'verify stamps where the clip was found');
+    assert.equal(d.foundOn.workingsetIndex, 0);
+  }
+
+  const events = await eventStore.readAll('test-event');
+  assert.ok(events.some((e) => e.type === 'take-disk'));
+  const verified = events.find((e) => e.type === 'take-verified');
+  assert.ok(verified.payload.decks.every((d) => d.disk && d.foundOn), 'verified payload carries both stamps');
+
+  // Replay: a fresh TakeManager rebuilt from the log carries the stamps.
+  const tm2 = new TakeManager({
+    eventStore, eventId: 'test-event',
+    readClips: async () => [], readActiveDisk: async () => null,
+  });
+  tm2.loadFromEvents(events);
+  const replayed = tm2.takes.get(rec.take.takeName);
+  assert.equal(replayed.decks[0].disk.deviceName, 'sd1');
+  assert.equal(replayed.decks[0].foundOn.workingsetIndex, 0);
 });
 
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {

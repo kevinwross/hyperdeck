@@ -72,6 +72,7 @@ export class FleetOrchestrator extends EventEmitter {
         eventStore,
         eventId,
         readClips: (uniqueId) => this._readClips(uniqueId),
+        readActiveDisk: (uniqueId) => this._readActiveDisk(uniqueId),
       });
       this.tagManager = new TagManager({ eventStore, eventId });
       // Tag mutations reach WS clients through the fleet-event channel.
@@ -459,20 +460,36 @@ export class FleetOrchestrator extends EventEmitter {
     const targetTc = formatFrames(target, fps);
 
     const seek = await this.seekFleet({ tc: targetTc, perDeckTimeoutMs });
-    if (!seek.ok) {
-      const detail = seek.failed.map((f) => `${f.uniqueId}: ${f.delta ?? f.error ?? 'miss'}`).join(', ');
+    if (seek.failed.length === seek.results.length) {
+      const detail = seek.failed.map((f) => `${this._deckName(f.uniqueId)}: ${f.error ?? f.delta ?? 'miss'}`).join(', ');
       throw new Error(`tag load seek incomplete (${detail})`);
     }
+    // Partial READY with loud exclusion (Kevin, field round 13): a deck that
+    // cannot position (empty timeline — media removed or never recorded) is
+    // EXCLUDED, never silently dropped and never allowed to abort the load.
+    // The UI names every excluded deck on the ready banner and the toast;
+    // playTake's policy (b) flags the same decks at play time.
+    const excluded = seek.failed.map((f) => ({
+      uniqueId: f.uniqueId,
+      name: this._deckName(f.uniqueId),
+      reason: f.error ?? f.delta ?? 'miss',
+    }));
     this.loaded = {
       tagId,
       takeName: tag.takeId,
       targetTc,
       file: tag.takeFile ? `${tag.takeFile}.mp4` : null,
       seeked: true,
+      excluded,
     };
     this._setFleetMode('READY');
     this.emit('fleet-event', { type: 'tag-loaded', ...this.loaded, results: seek.results });
     return { seeked: true, targetTc, loaded: this.loaded, results: seek.results };
+  }
+
+  /** Operator-facing deck name for a uid (falls back to the uid itself). */
+  _deckName(uid) {
+    return this._findSession(uid)?.state.name ?? uid;
   }
 
   _uid(session) {
@@ -490,6 +507,28 @@ export class FleetOrchestrator extends EventEmitter {
     const session = this._findSession(uniqueId);
     if (!session) throw new Error(`no session for unique id ${uniqueId}`);
     return session.getClips();
+  }
+
+  /**
+   * The deck's current record target (field round 13): /media/active plus the
+   * workingset volume name. Throws when the session is gone or the deck does
+   * not answer — callers treat it as best effort.
+   */
+  async _readActiveDisk(uniqueId) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`no session for unique id ${uniqueId}`);
+    const active = await session.getActiveMedia();
+    if (!active) return null;
+    let volumeName = null;
+    try {
+      const ws = await session.getWorkingSet();
+      volumeName = ws.workingset?.[active.workingsetIndex]?.volume ?? null;
+    } catch { /* volume name is nice-to-have; the coordinate stands alone */ }
+    return {
+      deviceName: active.deviceName ?? null,
+      workingsetIndex: Number.isInteger(active.workingsetIndex) ? active.workingsetIndex : null,
+      volumeName,
+    };
   }
 
   /**
@@ -828,6 +867,22 @@ export class FleetOrchestrator extends EventEmitter {
         : { uniqueId: this._uid(participants[i]), rolled: false, error: r.reason?.message ?? String(r.reason) }
     ));
     await this.takeManager.markRollResults(takeRecord.takeName, results);
+
+    // Roll-time disk stamp (field round 13): the workingset coordinate of the
+    // disk each deck was actually recording to, read right after the roll
+    // confirms. Best effort per deck — a deck that does not answer /media
+    // stays unstamped; nothing is guessed.
+    const diskStamped = await Promise.allSettled(
+      participants.map(async (session, i) => {
+        if (!results[i]?.rolled) return null;
+        const disk = await this._readActiveDisk(this._uid(session));
+        return disk ? { uniqueId: this._uid(session), disk } : null;
+      })
+    );
+    await this.takeManager.markDiskResults(
+      takeRecord.takeName,
+      diskStamped.filter((r) => r.status === 'fulfilled').map((r) => r.value).filter(Boolean)
+    );
 
     const rolledCount = results.filter((r) => r.rolled).length;
     if (rolledCount > 0) {

@@ -39,6 +39,37 @@ function csvField(value) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+/**
+ * Operator-facing disk label for a take-deck record (field round 13): the
+ * roll-time stamp when present, else the verify-time find. Null when the deck
+ * never answered /media — exports say "unknown", never guess.
+ */
+function diskLabel(deck) {
+  const disk = deck?.disk ?? deck?.foundOn ?? null;
+  if (!disk) return null;
+  return `${disk.deviceName ?? '?'}/${disk.volumeName || '?'}`;
+}
+
+/** Disk holding the file a tag points at (its deck record; master fallback). */
+function diskLabelOfTake(take, takeFile) {
+  const decks = take?.decks ?? [];
+  const deck = decks.find((d) => {
+    const commanded = d.commandedClip ?? (d.expectedFile ? d.expectedFile.replace(/\.mp4$/, '') : null);
+    return commanded === takeFile;
+  }) ?? decks[0];
+  return diskLabel(deck);
+}
+
+/** Distinct disk labels across a take's decks — where the footage lives. */
+function diskLabelsOfTake(take) {
+  const labels = new Set();
+  for (const d of take?.decks ?? []) {
+    const label = diskLabel(d);
+    if (label) labels.add(label);
+  }
+  return [...labels];
+}
+
 export class TagManager extends EventEmitter {
   /**
    * @param {{eventStore: import('./event-store.js').EventStore, eventId: string}} opts
@@ -257,7 +288,7 @@ export class TagManager extends EventEmitter {
     const takeById = new Map(takes.map((t) => [t.takeName, t]));
     const joined = tags.map((tag) => {
       const take = takeById.get(tag.takeId);
-      return { ...tag, takeStatus: take ? take.status : null };
+      return { ...tag, takeStatus: take ? take.status : null, takeDisk: take ? diskLabelOfTake(take, tag.takeFile) : null };
     });
     const stamp = sanitizeComponent(this.eventId);
     const scope = match !== null && match !== '' ? `_match${sanitizeComponent(String(match))}` : '';
@@ -273,15 +304,18 @@ export class TagManager extends EventEmitter {
         takes: takes.map((t) => ({
           takeName: t.takeName, matchId: t.matchId ?? null, status: t.status ?? null,
           startTc: t.startTc ?? null, commandedDurationSec: t.commandedDurationSec ?? null,
-          decks: (t.decks ?? []).map((d) => ({ uniqueId: d.uniqueId, expectedFile: d.expectedFile ?? null, frameCount: d.frameCount ?? null })),
+          decks: (t.decks ?? []).map((d) => ({
+            uniqueId: d.uniqueId, expectedFile: d.expectedFile ?? null, file: d.file ?? null,
+            frameCount: d.frameCount ?? null, disk: d.disk ?? null, foundOn: d.foundOn ?? null,
+          })),
         })),
         tags: joined,
       }, null, 2) + '\n';
     } else if (format === 'csv') {
       filename = `${base}.csv`;
-      const header = ['takeName', 'matchId', 'offsetFrames', 'absTc', 'label', 'presetLabelId', 'source', 'takeFile', 'takeStatus', 'createdAt'];
+      const header = ['takeName', 'matchId', 'offsetFrames', 'absTc', 'label', 'presetLabelId', 'source', 'takeFile', 'takeStatus', 'takeDisk', 'createdAt'];
       const rows = joined.map((t) => [
-        t.takeId, t.matchId, t.offsetFrames, t.absTc, t.label, t.presetLabelId, t.source, t.takeFile, t.takeStatus, t.createdAt,
+        t.takeId, t.matchId, t.offsetFrames, t.absTc, t.label, t.presetLabelId, t.source, t.takeFile, t.takeStatus, t.takeDisk, t.createdAt,
       ].map(csvField).join(','));
       content = header.join(',') + '\n' + rows.join('\n') + (rows.length ? '\n' : '');
     } else {
@@ -308,6 +342,10 @@ export class TagManager extends EventEmitter {
     for (const name of takeNames) {
       const take = takeById.get(name);
       const takeTags = byTake.get(name);
+      // Where the footage lives (field round 13): the take's disk stamps, so
+      // a playlist reader knows which physical disk to mount.
+      const disks = diskLabelsOfTake(take);
+      if (disks.length > 0) lines.push(`# footage on: ${disks.join(' · ')}`);
       // Take end in frames (for the last tag's duration): verified frame counts
       // at each deck's rate, else the commanded duration.
       let endFrames = null;

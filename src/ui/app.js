@@ -682,8 +682,16 @@ async function loadTag(tag, node) {
     // Review flow (R-26): clicking a tag makes its file current too.
     if (node?.take?.takeName) currentTakeName = node.take.takeName;
     const r = await postJson('/api/fleet/load-tag', { tagId: tag.id });
-    if (r.seeked) toast(`Loaded @ ${r.targetTc} — press PLAY on Fleet Control`);
-    else toast(r.reason || 'Not loaded (fleet busy)', false);
+    if (r.seeked) {
+      const excluded = r.loaded?.excluded ?? [];
+      if (excluded.length > 0) {
+        toast(`Loaded @ ${r.targetTc} on ${ (cachedState?.decks?.length ?? 0) - excluded.length }/${cachedState?.decks?.length ?? '?'} decks — EXCLUDED: ${excluded.map((e) => `${e.name ?? e.uniqueId}: ${e.reason}`).join('; ')}`, true);
+      } else {
+        toast(`Loaded @ ${r.targetTc} — press PLAY on Fleet Control`);
+      }
+    } else {
+      toast(r.reason || 'Not loaded (fleet busy)', false);
+    }
   } catch (e) { toast(e.message, true); }
   refreshSoon();
 }

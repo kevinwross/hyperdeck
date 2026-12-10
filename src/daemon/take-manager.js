@@ -52,15 +52,19 @@ function newerClip(a, b) {
 export class TakeManager extends EventEmitter {
   /**
    * @param {{eventStore: import('./event-store.js').EventStore, eventId: string,
-   *          readClips: (uniqueId: string) => Promise<Array<{filePath: string, clipUniqueId?: number, startTimecode?: string, frameCount?: number, videoFormat?: {name?: string}}>>}} opts
+   *          readClips: (uniqueId: string) => Promise<Array<{filePath: string, clipUniqueId?: number, startTimecode?: string, frameCount?: number, videoFormat?: {name?: string}}>>>,
+   *          readActiveDisk?: (uniqueId: string) => Promise<{deviceName?: string|null, workingsetIndex?: number|null}|null>}} opts
+   *   readActiveDisk (optional, field round 13): the deck's current record
+   *   target, read at verify time to stamp where each clip was FOUND.
    */
-  constructor({ eventStore, eventId, readClips }) {
+  constructor({ eventStore, eventId, readClips, readActiveDisk = null }) {
     super();
     if (!eventStore || !eventId) throw new Error('TakeManager requires { eventStore, eventId }');
     if (typeof readClips !== 'function') throw new Error('TakeManager requires a readClips(uniqueId) callback');
     this.eventStore = eventStore;
     this.eventId = eventId;
     this.readClips = readClips;
+    this.readActiveDisk = readActiveDisk;
     this.takes = new Map(); // takeName → take
     this._pending = new Set(); // in-flight verify promises (settle() for tests/shutdown)
   }
@@ -114,6 +118,12 @@ export class TakeManager extends EventEmitter {
         startTc: null,
         frameCount: null,
         anomaly: null,
+        // Disk coordinates (field round 13): `disk` = where the deck was
+        // recording at roll; `foundOn` = where verify found the clip. A deck
+        // that fails over to another slot on empty loses track of earlier
+        // recordings otherwise — these stamps are the only stable pointer.
+        disk: null,
+        foundOn: null,
       };
     });
     const record = {
@@ -150,6 +160,30 @@ export class TakeManager extends EventEmitter {
       if (!r.rolled) deck.anomaly = deck.anomaly || 'roll failed (not confirmed within timeout)';
     }
     this.emit('take', { ...take });
+  }
+
+  /**
+   * Stamp the disk each deck was recording to at roll time (field round 13):
+   * the workingset coordinate read from /media/active right after the roll.
+   * A deck that fails over to another slot when the active one fills loses
+   * track of which physical disk holds which take otherwise — the stamp (and
+   * the verify-time `foundOn`) are the only stable pointers to the footage.
+   * Entries without a disk leave the record null; nothing is guessed.
+   */
+  async markDiskResults(takeName, results) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    const stamped = [];
+    for (const r of results ?? []) {
+      const deck = take.decks.find((d) => d.uniqueId === r.uniqueId);
+      if (!deck || !r.disk) continue;
+      deck.disk = r.disk;
+      stamped.push({ uniqueId: deck.uniqueId, ...r.disk });
+    }
+    if (stamped.length === 0) return take;
+    await this.eventStore.append(this.eventId, 'take-disk', { takeName, decks: stamped });
+    this.emit('take', { ...take });
+    return take;
   }
 
   /**
@@ -224,6 +258,21 @@ export class TakeManager extends EventEmitter {
       }
       deck.file = clip.filePath;
       deck.frameCount = clip.frameCount ?? null;
+      // Where the clip was FOUND (field round 13): the deck's record target at
+      // verify time. Aim (disk at roll) and landing can differ when the deck
+      // failed over mid-take — the mismatch is recorded, never judged: a move
+      // during recording is the deck doing its job, not an anomaly.
+      if (this.readActiveDisk) {
+        try {
+          const active = await this.readActiveDisk(deck.uniqueId);
+          deck.foundOn = active
+            ? {
+              deviceName: active.deviceName ?? null,
+              workingsetIndex: Number.isInteger(active.workingsetIndex) ? active.workingsetIndex : null,
+            }
+            : null;
+        } catch { /* foundOn is best effort; the clip match stands alone */ }
+      }
       if (!clip.startTimecode) {
         deck.anomaly = 'startTimecode missing on readback';
         anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
@@ -267,7 +316,7 @@ export class TakeManager extends EventEmitter {
         status: take.status,
         startTc: take.startTc,
         anomalies,
-        decks: take.decks.map((d) => ({ uniqueId: d.uniqueId, file: d.file, startTc: d.startTc, frameCount: d.frameCount, anomaly: d.anomaly })),
+        decks: take.decks.map((d) => ({ uniqueId: d.uniqueId, file: d.file, startTc: d.startTc, frameCount: d.frameCount, anomaly: d.anomaly, disk: d.disk ?? null, foundOn: d.foundOn ?? null })),
       }
     );
     this.emit('take', { ...take, decks: take.decks.map((d) => ({ ...d })) });
@@ -312,8 +361,22 @@ export class TakeManager extends EventEmitter {
             startTc: null,
             frameCount: null,
             anomaly: null,
+            disk: null,
+            foundOn: null,
           })),
         });
+      } else if (rec.type === 'take-disk') {
+        const take = this.takes.get(p.takeName);
+        if (!take) continue;
+        for (const d of p.decks ?? []) {
+          const deck = take.decks.find((x) => x.uniqueId === d.uniqueId);
+          if (!deck) continue;
+          deck.disk = {
+            deviceName: d.deviceName ?? null,
+            workingsetIndex: Number.isInteger(d.workingsetIndex) ? d.workingsetIndex : null,
+            volumeName: d.volumeName ?? null,
+          };
+        }
       } else if (rec.type === 'take-stopped') {
         const take = this.takes.get(p.takeName);
         if (!take) continue;
@@ -339,6 +402,8 @@ export class TakeManager extends EventEmitter {
           deck.startTc = d.startTc ?? deck.startTc;
           deck.frameCount = d.frameCount ?? deck.frameCount;
           deck.anomaly = d.anomaly ?? deck.anomaly;
+          deck.disk = d.disk ?? deck.disk;
+          deck.foundOn = d.foundOn ?? deck.foundOn;
         }
         const frames = (p.decks ?? []).map((d) => d.frameCount).filter((n) => Number.isFinite(n));
         if (frames.length > 0) take.durationFrames = Math.max(...frames);

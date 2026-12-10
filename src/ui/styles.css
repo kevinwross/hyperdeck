@@ -240,12 +240,12 @@ header p { margin: 0 0 16px; color: var(--txt-dim); font-size: 12.5px; line-heig
 .note { margin-top: 18px; font-size: 11px; color: var(--txt-dim); line-height: 1.6; border-top: 1px solid #2c2c34; padding-top: 12px; }
 
 /* Health-detail modal rows (click a status box for the why). */
-.hrow { display: flex; gap: 9px; align-items: center; border: 1px solid #3a3a44; border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; font-size: 11.5px; }
-.hrow .status-light { width: 26px; height: 26px; font-size: 13px; border-radius: 6px; cursor: default; flex: none; }
-.hrow-main { flex: 1; min-width: 0; }
+.hrow { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 3px 9px; align-items: center; border: 1px solid #3a3a44; border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; font-size: 11.5px; }
+.hrow .status-light { grid-row: 1 / span 2; width: 26px; height: 26px; font-size: 13px; border-radius: 6px; cursor: default; }
+.hrow-main { min-width: 0; }
 .hrow-name { font-weight: 600; }
 .hrow-why { color: var(--txt-dim); font-size: 10.5px; line-height: 1.4; }
-.hrow-meta { color: #7f8ea3; font-size: 10px; text-align: right; white-space: nowrap; }
+.hrow-meta { grid-column: 2; color: #7f8ea3; font-size: 10px; }
 .hsum { font-size: 11.5px; color: var(--lcd-dim); margin-bottom: 10px; }
 
 /* ===== Modals ===== */

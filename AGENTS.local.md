@@ -14,7 +14,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Definition of done
 
-- [x] Tests pass: `node --test test/` (121 tests as of 2026-12-09 field round 11; keep green each milestone)
+- [x] Tests pass: `node --test test/` (124 tests as of 2026-12-09 field round 13; keep green each milestone)
 - [ ] Lint/type checks: none configured yet (add when tooling lands)
 - [ ] Documentation updated for any change to behavior, configuration, or public interface (plan / architecture / findings in the same change)
 - [ ] Bench-touching probes run read-only-clean (e.g. `node probes/tc-compare.js`)

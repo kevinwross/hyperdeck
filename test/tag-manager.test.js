@@ -154,7 +154,7 @@ test('export csv: header, rows, and RFC4180 quoting for label commas', async (t)
   const ex = await tm.export({ format: 'csv', takes: [takeA] });
   assert.equal(ex.contentType, 'text/csv');
   const lines = ex.content.trim().split('\n');
-  assert.equal(lines[0], 'takeName,matchId,offsetFrames,absTc,label,presetLabelId,source,takeFile,takeStatus,createdAt');
+  assert.equal(lines[0], 'takeName,matchId,offsetFrames,absTc,label,presetLabelId,source,takeFile,takeStatus,takeDisk,createdAt');
   assert.ok(lines[1].startsWith('ev_r1_1_1,1,300,00:10:05:00,"score, great",'));
   assert.ok(lines[1].includes(',review,,verified,'), `csv row must carry source/takeFile(empty)/status: ${lines[1]}`);
 });
@@ -172,6 +172,26 @@ test('export m3u8 playlist: chronological spans + take files', async (t) => {
   assert.equal(lines[1], '#EXTINF:3.00,first');
   assert.equal(lines[2], 'ev_r1_1_1.mp4');
   assert.equal(lines[3], '#EXTINF:2.00,second');
+});
+
+test('export surfaces the recording disk (field round 13): csv column, json stamps, m3u8 comment', async (t) => {
+  const { tm } = await fixture(t);
+  const take = structuredClone(takeA);
+  take.decks = [{
+    uniqueId: 'uid-a', expectedFile: 'ev_r1_1_1_A.mp4', frameCount: 600, fps: 60,
+    disk: { deviceName: 'sd1', workingsetIndex: 0, volumeName: 'UNTITLED' },
+    foundOn: { deviceName: 'sd1', workingsetIndex: 0 },
+  }];
+  await tm.capture({ take, absTc: '00:10:05:00', label: 'score', source: TAG_SOURCES.REVIEW, fps: 60 });
+  const csv = await tm.export({ format: 'csv', takes: [take] });
+  const [header, row] = csv.content.trim().split('\n');
+  assert.match(header, /,takeStatus,takeDisk,createdAt$/);
+  assert.match(row, /,verified,sd1\/UNTITLED,/);
+  const json = JSON.parse((await tm.export({ format: 'json', takes: [take] })).content);
+  assert.equal(json.takes[0].decks[0].disk.volumeName, 'UNTITLED');
+  assert.equal(json.takes[0].decks[0].foundOn.workingsetIndex, 0);
+  const m3u8 = await tm.export({ format: 'm3u8', takes: [take] });
+  assert.match(m3u8.content, /^# footage on: sd1\/UNTITLED$/m);
 });
 
 test('export rejects unknown formats loudly', async (t) => {

@@ -184,13 +184,17 @@ function takeBadgeOf(take) {
  * READY bar banner text (prototype Clip Selector):
  * `READY TO PLAY · file @ tc — press PLAY on Fleet Control`, or null when
  * nothing is loaded. `loaded` is the orchestrator's loaded shape
- * ({file, targetTc, takeName}).
+ * ({file, targetTc, takeName, excluded?}). A partial load (field round 13)
+ * appends the excluded decks so the banner never claims a whole fleet.
  */
 export function readyBannerText(loaded) {
   if (!loaded || !loaded.seeked) return null;
   const file = loaded.file || loaded.takeName || '—';
   const tc = loaded.targetTc ?? '—';
-  return `READY TO PLAY · ${file} @ ${tc} — press PLAY on Fleet Control`;
+  const base = `READY TO PLAY · ${file} @ ${tc} — press PLAY on Fleet Control`;
+  const excluded = Array.isArray(loaded.excluded) ? loaded.excluded : [];
+  if (excluded.length === 0) return base;
+  return `${base} · EXCLUDED: ${excluded.map((e) => `${e.name ?? e.uniqueId} (${e.reason ?? 'seek failed'})`).join('; ')}`;
 }
 
 /** Shuttle position (prototype: absolute drag 0–100%) ↔ frames within a span.

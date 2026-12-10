@@ -12,6 +12,7 @@ import { startFakeFleet } from '../tools/fake-deck-server.js';
 import { FleetOrchestrator } from '../src/daemon/fleet-orchestrator.js';
 import { EventStore } from '../src/daemon/event-store.js';
 import { TAKE_STATUS } from '../src/daemon/take-manager.js';
+import { readyBannerText } from '../src/shared/ui-model.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -156,6 +157,30 @@ test('loadTag on idle seeks tag − preRoll (clamped, D-22), enters READY, sets 
   assert.equal(snap.loaded.tagId, early.tag.id);
   assert.equal(snap.tags.count, 2);
   assert.equal(snap.settings.preRollSec, 2);
+});
+
+test('loadTag excludes empty-timeline decks and stays READY on the rest (field round 13)', async (t) => {
+  const { fleet, orch } = await bootOrchestrator(t, { decks: 3, settings: { preRollSec: 2 } });
+  await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  await sleep(3500);
+  const mid = await orch.captureTag({ label: 'mid' });
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  await waitFor(() => orch.tagManager.get(mid.tag.id).offsetFrames !== null, { timeout: 5000 });
+
+  // Pull one deck's media: its timeline is empty, the map build fails, and
+  // the deck is EXCLUDED — the other two still load and the fleet is READY.
+  fleet.decks[1].clips.length = 0;
+  const res = await orch.loadTag(mid.tag.id);
+  assert.equal(res.seeked, true);
+  assert.equal(orch.fleetMode, 'READY');
+  assert.equal(orch.loaded.excluded.length, 1);
+  assert.equal(orch.loaded.excluded[0].uniqueId, fleet.decks[1].uniqueId);
+  assert.match(orch.loaded.excluded[0].reason, /no usable clips/);
+  assert.equal(res.results.filter((r) => r.ok).length, 2, 'the other decks seeked');
+
+  // The ready banner names the exclusion — loud, never silent.
+  assert.match(readyBannerText(orch.loaded), /EXCLUDED: FAKE-1/);
 });
 
 test('loadTag is inert during RECORDING and PLAYING (D-21) and refuses unverified takes', async (t) => {
