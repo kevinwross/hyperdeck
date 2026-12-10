@@ -1,0 +1,167 @@
+// Daemon entry. Modes (R-50): `--simulate` (fake fleet in-process, no deck
+// writes possible) or `--armed` (real roster from settings). Default mode is
+// simulate: an accidental bare `npm start` must never touch hardware.
+//
+// Usage: node src/daemon/index.js [--simulate|--armed] [--api-port N]
+//        [--decks N] [--data-dir DIR] [--host ADDR]
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import { startFakeFleet } from '../../tools/fake-deck-server.js';
+import { FleetOrchestrator } from './fleet-orchestrator.js';
+import { FmsAdapter } from './fms-adapter.js';
+import { createApiServer } from './api-server.js';
+import { SettingsStore, DEFAULT_SETTINGS } from './settings-store.js';
+import { EventStore } from './event-store.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const UI_DIR = path.join(REPO_ROOT, 'src', 'ui');
+
+/**
+ * Boot the daemon (used by the CLI below and by the simulate-boot test).
+ * @param {{mode?: 'simulate'|'armed', apiPort?: number, host?: string,
+ *          decks?: number, dataDir?: string, settings?: object}} opts
+ * @returns {Promise<{api: object, orchestrator: FleetOrchestrator,
+ *   fakeFleet: object|null, settingsStore: SettingsStore, eventStore: EventStore,
+ *   stop: () => Promise<void>}>}
+ */
+export async function startDaemon(opts = {}) {
+  const mode = opts.mode === 'armed' ? 'armed' : 'simulate';
+  const host = opts.host || '127.0.0.1';
+  const apiPort = opts.apiPort ?? 8383;
+  const dataDir = opts.dataDir || path.join(REPO_ROOT, 'data');
+  const settingsStore = new SettingsStore({ file: path.join(dataDir, 'settings.json') });
+  // Settings: armed reads the authoritative file; simulate uses the passed
+  // settings or the defaults (simulate must not pollute real configuration).
+  const settings = opts.settings || (mode === 'armed' ? await settingsStore.load() : structuredClone(DEFAULT_SETTINGS));
+
+  let fakeFleet = null;
+  let roster;
+  if (mode === 'simulate') {
+    // Ephemeral roster pointing at in-process fake decks; the settings file
+    // is not touched (simulate must not pollute real configuration).
+    const deckCount = opts.decks ?? 4;
+    fakeFleet = await startFakeFleet({ decks: deckCount, host: '127.0.0.1' });
+    roster = fakeFleet.decks.map((d) => ({
+      uniqueId: d.uniqueId,
+      name: d.name,
+      host: '127.0.0.1',
+      ethPort: d.ethPort,
+      restPort: d.restPort,
+    }));
+  } else {
+    roster = settings.decks;
+    if (!Array.isArray(roster) || roster.length === 0) {
+      await fakeFleet?.stop();
+      throw new Error(
+        'armed mode requires a non-empty roster in settings (data/settings.json → decks[]); ' +
+        'list candidates with `node tools/discover.js`, then add them to decks[] ' +
+        '(runtime add/remove exists via the API but is not persisted across restarts). ' +
+        'Use --simulate for now.'
+      );
+    }
+    if (!settings.eventId) {
+      await fakeFleet?.stop();
+      throw new Error(
+        'armed mode requires settings.eventId (event-scoped persistence, R-43) — ' +
+        'set it in data/settings.json (e.g. "state-final-2027").'
+      );
+    }
+  }
+
+  // Event store: simulate keeps it ephemeral (temp dir, removed on stop) so a
+  // dry run never writes data/; armed persists under the data dir (R-43).
+  let simulateTmpRoot = null;
+  let eventDir;
+  let eventId = settings.eventId;
+  if (mode === 'simulate') {
+    simulateTmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-sim-'));
+    eventDir = path.join(simulateTmpRoot, 'events');
+    eventId = eventId || `sim_${Date.now()}`;
+  } else {
+    eventDir = path.join(dataDir, 'events');
+  }
+  const eventStore = new EventStore({ dir: eventDir });
+
+  const orchestrator = new FleetOrchestrator({
+    roster, mode, eventStore, eventId, settings,
+    tcMasterDeckId: settings.tcMasterDeckId ?? null,
+    // TC freshness root: the monitor's sample cadence is what every pushed
+    // readout carries, so 500 ms pushes need 500 ms samples behind them
+    // (Kevin field round 8: clocks stepped unevenly at 1 Hz push / 1.5 s
+    // sample). Revert knob: this one option.
+    monitorIntervalMs: 500,
+  });
+  // Restore durable takes and tags at startup by replaying the event log
+  // (field round 4, 2026-12-09 — a restart once lost every verified take
+  // while tags survived as orphans). Takes load first so tags anchor to
+  // real takes; a take whose verify never persisted stays unverified.
+  const persistedEvents = await eventStore.readAll(eventId);
+  if (orchestrator.takeManager) {
+    orchestrator.takeManager.loadFromEvents(persistedEvents);
+  }
+  if (orchestrator.tagManager) {
+    orchestrator.tagManager.loadFromEvents(persistedEvents);
+  }
+  // FMS seam (T5.3 / D-11): v1 = interface + mock. The adapter is always
+  // present but DISARMED (settings.fms.enabled gates a future real client;
+  // failover = revert to manual). postRollSec drives the match-stop re-arm.
+  // Event component: eventName (SET/MENU) → eventId → 'fms' fallback; take
+  // names stay {event}_{round}_{match}_{take}, D-9.
+  const fmsAdapter = new FmsAdapter({
+    orchestrator,
+    event: settings.eventName || settings.eventId || 'fms',
+    postRollSec: settings.fms?.postRollSec ?? 0,
+  });
+  orchestrator.fmsAdapter = fmsAdapter;
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, settingsStore, host, port: apiPort });
+  const addr = await api.listen();
+  const connectResults = await orchestrator.start();
+
+  const stop = async () => {
+    await api.close();
+    await orchestrator.stop();
+    await orchestrator.tagManager?.settle().catch(() => {});
+    await fakeFleet?.stop();
+    if (simulateTmpRoot) {
+      await fs.rm(simulateTmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
+  return { api, orchestrator, fmsAdapter, fakeFleet, settingsStore, eventStore, addr, connectResults, stop };
+}
+
+// ---- CLI ----
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  const arg = (name) => {
+    const i = process.argv.indexOf(`--${name}`);
+    return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1] : undefined;
+  };
+  const mode = process.argv.includes('--armed') ? 'armed' : 'simulate';
+  try {
+    const daemon = await startDaemon({
+      mode,
+      apiPort: arg('api-port') ? parseInt(arg('api-port'), 10) : undefined,
+      host: arg('host'),
+      decks: arg('decks') ? parseInt(arg('decks'), 10) : undefined,
+      dataDir: arg('data-dir'),
+    });
+    console.log(`hyperdeck daemon [${mode}] listening on http://${daemon.addr.host}:${daemon.addr.port}`);
+    for (const r of daemon.connectResults) {
+      console.log(`  deck ${r.key}: ${r.ok ? 'connected' : `FAILED (${r.error}) — reconnecting in background`}`);
+    }
+    const shutdown = async (sig) => {
+      console.log(`${sig}: shutting down`);
+      await daemon.stop();
+      process.exit(0);
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+  } catch (e) {
+    console.error(`FATAL: ${e.message}`);
+    process.exit(1);
+  }
+}

@@ -1,0 +1,1180 @@
+// fleet-orchestrator — owns the deck sessions, the fleet-mode state machine,
+// the fan-out record/stop pipelines, and the pre-take gate. M5 adds
+// solo/auto-fleet filtering (R-28/29), per-deck control legality (D-13),
+// and roster add/remove (R-54); the FMS seam attaches via this.fmsAdapter.
+//
+// Boundaries: decks are reached ONLY through DeckSession (one per configured
+// deck, keyed by `unique id`); persistence ONLY through the event-store (via
+// take-manager). Single-writer (D-20): this is the only module issuing deck
+// commands; api-server clients submit intents, they never touch sessions.
+//
+// Fan-out concurrency (architecture §1.1): commands go out concurrently — one
+// in-flight per deck — with Promise.allSettled + per-deck timeout, so one bad
+// deck never aborts the fan-out (partial-failure policy b, R-06b). Concurrent
+// dispatch ≠ simultaneous roll: roll is confirmed per deck by polling record
+// state (ack ≠ rolling, findings §2).
+import { EventEmitter } from 'node:events';
+import { DeckSession } from './deck-session.js';
+import { TcMonitor, HEALTH } from './tc-monitor.js';
+import { TakeManager, TAKE_STATUS } from './take-manager.js';
+import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
+import { deckClipName } from '../shared/naming.js';
+import { TcTimelineMap } from '../shared/position-map.js';
+import { tcToFrames, formatFrames } from '../shared/tc.js';
+
+/** Per-deck ceiling for a fan-out command; the losing promise keeps running but is classified failed. */
+const DEFAULT_DECK_TIMEOUT_MS = 10000;
+/** Steady-state freshness window for the R-40 gate (T2.3: <2 s). */
+const STEADY_FRESHNESS_MS = 2000;
+/** Full two-sample lockstep gate spacing (plan §3.9: two samples, 4 s apart). */
+const FULL_GATE_GAP_MS = 4000;
+/** Per-deck transport actions legal only on a solo deck (D-13, T5.2). */
+const DECK_CONTROL_ACTIONS = ['record', 'stop', 'play', 'jog', 'seek'];
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms: ${label}`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+export class FleetOrchestrator extends EventEmitter {
+  /**
+   * @param {{roster: object[], mode?: string, eventStore?: import('./event-store.js').EventStore,
+   *          eventId?: string, tcMasterDeckId?: string|null, monitorIntervalMs?: number,
+   *          settings?: object|null}} opts
+   */
+  constructor({ roster = [], mode = 'simulate', eventStore = null, eventId = null, tcMasterDeckId = null, monitorIntervalMs = 1500, settings = null } = {}) {
+    super();
+    if (!Array.isArray(roster)) throw new Error('roster must be an array');
+    if (roster.length === 0) throw new Error('roster must not be empty (enroll decks first, R-54)');
+    this.mode = mode;
+    this.fleetMode = 'IDLE'; // fleet state machine (architecture §3)
+    this.tcMasterDeckId = tcMasterDeckId;
+    this.sessions = new Map(); // key: roster uniqueId (pre-discovery) → DeckSession
+    for (const entry of roster) {
+      const session = new DeckSession(entry);
+      this.sessions.set(entry.uniqueId || entry.name || `${entry.host}:${entry.ethPort}`, session);
+      session.on('state', (snap) => this.emit('deck-state', snap));
+    }
+    this.monitor = new TcMonitor({ sessions: [...this.sessions.values()], intervalMs: monitorIntervalMs });
+    this.monitor.on('error', (e) => this.emit('monitor-error', e));
+    this.takeManager = null;
+    this.tagManager = null;
+    // Fire-and-forget tag backfills (event-store writes): tracked so stop()
+    // settles them before teardown — a dangling append races cleanup.
+    this._backfills = new Set();
+    if (eventStore) {
+      if (!eventId) throw new Error('eventStore requires an eventId');
+      this.takeManager = new TakeManager({
+        eventStore,
+        eventId,
+        readClips: (uniqueId) => this._readClips(uniqueId),
+      });
+      this.tagManager = new TagManager({ eventStore, eventId });
+      // Tag mutations reach WS clients through the fleet-event channel.
+      this.tagManager.on('tag', (evt) => this.emit('fleet-event', evt));
+      // Take status changes (verify settling verified/degraded) reach WS
+      // clients too — the clip selector's badges depend on them.
+      this.takeManager.on('take', (take) => this.emit('fleet-event', {
+        type: 'take-state', takeName: take.takeName, status: take.status, startTc: take.startTc ?? null,
+      }));
+      // Live-captured tags have no offset until the take's start TC is
+      // verified — backfill them the moment it becomes known.
+      this.takeManager.on('take', (take) => {
+        if (!take.startTc || !this.tagManager) return;
+        const fps = take.decks.find((d) => d.fps)?.fps ?? 60;
+        const p = this.tagManager.backfillTakeStart(take.takeName, take.startTc, fps)
+          .catch((e) => this.emit('tag-error', { takeName: take.takeName, error: e.message }))
+          .finally(() => this._backfills.delete(p));
+        this._backfills.add(p);
+      });
+    }
+    // Settings-derived values (architecture §5). The orchestrator consumes
+    // settings; it never owns the settings file.
+    this.preRollSec = Number.isFinite(settings?.preRollSec) ? settings.preRollSec : 3;
+    this.tagLabels = Array.isArray(settings?.tagLabels)
+      ? settings.tagLabels.slice(0, PRESET_COUNT)
+      : new Array(PRESET_COUNT).fill('');
+    // M5.5 match/session state (Fleet Control card): record naming defaults
+    // come from here; FMS onMatchStart and the SET modal override at runtime.
+    this.matchState = {
+      event: settings?.eventName || settings?.eventId || null,
+      round: settings?.roundPrefix ?? 'Qualification',
+      match: settings?.matchNumber ?? 1,
+      take: 1,
+    };
+    // M5.5 auto-stop budget (D-10): 0/blank settings = manual stop only. The
+    // 1 s timer ticks while RECORDING; elapsed is wall-clock from the active
+    // take's startedAt; overrun fires exactly one fleet stop.
+    const autoSec = Number.isFinite(settings?.autoStopDurationSec) && settings.autoStopDurationSec > 0
+      ? settings.autoStopDurationSec
+      : null;
+    this.autoStop = { on: autoSec !== null, budgetSec: autoSec };
+    this._autoStopTimer = null;
+    this._autoStopFired = false;
+    // M3/M5 state: solo (R-28) + auto-fleet (R-29) flags, fleet speed
+    // (% of normal; 100 = 1x), and the playback watcher.
+    this.solo = new Map(); // uniqueId → bool (default false, R-35/R-39)
+    this.autoFleet = new Map(); // uniqueId → bool (default false, R-29)
+    this.fleetSpeedPct = 100;
+    this._watcher = null;
+    this._watchedDecks = new Set();
+    // Tag-click load-ready state (T4.2 / D-21): set by loadTag, cleared by
+    // record/stop/play transitions.
+    this.loaded = null;
+    // FMS seam (T5.3 / D-11): assigned by the daemon wiring (startDaemon);
+    // null until then — API routes refuse loudly.
+    this.fmsAdapter = null;
+  }
+
+  // ---- Solo / auto-fleet (R-28/29/31/34, T5.1) ----
+
+  /** Toggle solo for a deck. Solo decks are masked from fleet commands
+   *  (record/seek/play/speed); fleet STOP always applies (R-31 — stopAll
+   *  never filters). The manual toggle is an unconditional operator
+   *  override; the AUTO-fleet rejoin is the gated path (_rejoinAutoFleet). */
+  setSolo(uniqueId, on) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    this.solo.set(uniqueId, !!on);
+    this.emit('deck-state', session.snapshot());
+    return { uniqueId, solo: !!on };
+  }
+
+  isSolo(session) {
+    return this.solo.get(this._uid(session)) === true;
+  }
+
+  /** Toggle auto-fleet (R-29): the deck exits solo and rejoins at the next
+   *  synchronizing fleet action — record-start, seek, or play-at-TC. Stop
+   *  and speed changes never trigger rejoin (R-29). */
+  setAutoFleet(uniqueId, on) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    this.autoFleet.set(this._uid(session), !!on);
+    this.emit('deck-state', session.snapshot());
+    return { uniqueId: this._uid(session), autoFleet: !!on };
+  }
+
+  isAutoFleet(session) {
+    return this.autoFleet.get(this._uid(session)) === true;
+  }
+
+  /**
+   * Rejoin solo decks with auto-fleet on at a synchronizing fleet action
+   * (R-29: record-start / seek / play-at-TC). Rejoin procedure (R-34):
+   * re-read deck state (resync), reset playback speed to the fleet speed,
+   * and leave the deck in the action's participant set so the pre-take
+   * gate covers it. A deck that is STILL RECORDING refuses rejoin and
+   * stays solo until it stops (plan §8.3). Per-deck failures are flagged,
+   * never silent (policy b).
+   * @returns {Promise<{rejoined: string[], refused: Array<{uniqueId: string, reason: string}>}>}
+   */
+  async _rejoinAutoFleet(action) {
+    const rejoined = [];
+    const refused = [];
+    for (const session of [...this.sessions.values()]) {
+      const uid = this._uid(session);
+      if (!this.isSolo(session) || !this.isAutoFleet(session)) continue;
+      let recording = false;
+      try { recording = (await session.getRecord()).recording === true; } catch { /* unreadable → resync below verifies */ }
+      if (recording) {
+        refused.push({ uniqueId: uid, reason: 'still recording (rejoin refuses mid-record)' });
+        continue;
+      }
+      try {
+        await session.resync(); // R-34: re-read deck state
+        if (await session.isPlaying().catch(() => false)) {
+          await session.play({ speedPct: this.fleetSpeedPct }); // R-34: speed reset
+        }
+      } catch (e) {
+        refused.push({ uniqueId: uid, reason: `rejoin failed: ${e.message}` });
+        continue;
+      }
+      this.solo.set(uid, false);
+      rejoined.push(uid);
+      this.emit('deck-state', session.snapshot());
+    }
+    if (rejoined.length > 0 || refused.length > 0) {
+      this.emit('fleet-event', { type: 'rejoin', action, rejoined, refused });
+    }
+    return { rejoined, refused };
+  }
+
+  /** Fleet speed as a percentage (25/50/100/200 …). Applies to the next play
+   *  and, when playing, immediately (mid-play change, R-22/E-9). Solo decks
+   *  are masked (R-28: fleet commands do not apply) and reported skipped. */
+  async setSpeedFleet(speedPct, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    if (!Number.isFinite(speedPct) || speedPct < -5000 || speedPct > 5000 || speedPct === 0) {
+      throw new Error(`fleet speed must be -5000..5000 (nonzero), got ${speedPct}`);
+    }
+    this.fleetSpeedPct = speedPct;
+    const targets = [...this.sessions.values()].filter((s) => !this.isSolo(s) && s.state.recording === false);
+    const results = await Promise.allSettled(
+      targets.map(async (session) => {
+        const playing = await withTimeout(session.isPlaying(), perDeckTimeoutMs, `isPlaying ${session.host}`);
+        if (playing) {
+          await withTimeout(session.play({ speedPct }), perDeckTimeoutMs, `speed ${speedPct}`);
+        }
+        const pb = await session.getPlayback().catch(() => null);
+        return { uniqueId: this._uid(session), playing, speed: pb?.speed ?? null };
+      })
+    );
+    const out = results.map((r) => (
+      r.status === 'fulfilled' ? r.value : { error: r.reason?.message ?? String(r.reason) }
+    ));
+    for (const s of [...this.sessions.values()]) {
+      if (this.isSolo(s)) out.push({ uniqueId: this._uid(s), skipped: 'solo (R-28)' });
+    }
+    return out;
+  }
+
+  get deckCount() {
+    return this.sessions.size;
+  }
+
+  // ---- Match/session context + auto-stop (M5.5, D-10) ----
+
+  /**
+   * Update the match/session state (FMS onMatchStart or the SET modal).
+   * A change of `match` resets the take counter to 1 — a new match is a new
+   * numbering run. event/round are strings (take-name components).
+   */
+  setMatchContext({ event = null, round = null, match = null } = {}) {
+    if (match !== null) {
+      if (!Number.isFinite(match) || match < 1) {
+        throw new Error(`match must be a positive number (got ${JSON.stringify(match)})`);
+      }
+      if (match !== this.matchState.match) {
+        this.matchState.match = match;
+        this.matchState.take = 1;
+      }
+    }
+    if (typeof event === 'string' && event) this.matchState.event = event;
+    if (typeof round === 'string' && round) this.matchState.round = round;
+    return { ...this.matchState };
+  }
+
+  /** Enable/disable the auto-stop budget. The budget value survives a toggle
+   *  off and on (the operator's setting, not this call's business). */
+  setAutoStop(on) {
+    this.autoStop.on = !!on;
+    this.emit('fleet-event', { type: 'auto-stop-state', autoStop: this.autoStopSnapshot() });
+    return this.autoStopSnapshot();
+  }
+
+  /** Extend the running auto-stop budget by N seconds (Fleet Control +10 s).
+   *  Loud validation: finite, 0 < seconds ≤ 3600, and the budget must be on. */
+  extendAutoStop(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 3600) {
+      throw new Error(`auto-stop extend must be a number in (0, 3600] (got ${JSON.stringify(seconds)})`);
+    }
+    if (!this.autoStop.on || this.autoStop.budgetSec === null) {
+      throw new Error('auto-stop has no budget to extend — set settings.autoStopDurationSec or enable it first');
+    }
+    this.autoStop.budgetSec += seconds;
+    this.emit('fleet-event', { type: 'auto-stop-state', autoStop: this.autoStopSnapshot() });
+    return this.autoStopSnapshot();
+  }
+
+  /** Consume a saved settings profile (api-server PUT /api/settings): the
+   *  orchestrator re-derives every settings-owned value from the new profile.
+   *  The roster is NOT re-read here — roster changes need a restart/roster
+   *  flow (settings writer's domain). */
+  applySettings(next) {
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      throw new Error('applySettings requires a settings object');
+    }
+    if (Number.isFinite(next.preRollSec) && next.preRollSec >= 0) this.preRollSec = next.preRollSec;
+    if (Array.isArray(next.tagLabels)) this.tagLabels = next.tagLabels.slice(0, PRESET_COUNT);
+    const autoSec = Number.isFinite(next.autoStopDurationSec) && next.autoStopDurationSec > 0
+      ? next.autoStopDurationSec
+      : null;
+    this.autoStop = { on: autoSec !== null, budgetSec: autoSec };
+    if (typeof next.eventName === 'string' && next.eventName) this.matchState.event = next.eventName;
+    if (typeof next.roundPrefix === 'string' && next.roundPrefix) this.matchState.round = next.roundPrefix;
+    if (Number.isFinite(next.matchNumber) && next.matchNumber >= 1) this.setMatchContext({ match: next.matchNumber });
+    this.emit('fleet-event', { type: 'auto-stop-state', autoStop: this.autoStopSnapshot() });
+    return { match: { ...this.matchState }, autoStop: this.autoStopSnapshot() };
+  }
+
+  /** Auto-stop state for snapshots/WS: the live remaining seconds while
+   *  RECORDING (wall-clock from the active take's startedAt), else null. */
+  autoStopSnapshot() {
+    let elapsedSec = null;
+    const active = this.takeManager?.activeTake;
+    if (this.fleetMode === 'RECORDING' && active?.startedAt) {
+      elapsedSec = (Date.now() - Date.parse(active.startedAt)) / 1000;
+    }
+    const remainingSec = this.autoStop.on && this.autoStop.budgetSec !== null && elapsedSec !== null
+      ? Math.max(0, Math.ceil(this.autoStop.budgetSec - elapsedSec))
+      : null;
+    return { on: this.autoStop.on, budgetSec: this.autoStop.budgetSec, remainingSec };
+  }
+
+  _startAutoStopTimer() {
+    if (this._autoStopTimer) return;
+    this._autoStopTimer = setInterval(() => this._tickAutoStop(), 1000);
+    this._autoStopTimer.unref?.();
+  }
+
+  _stopAutoStopTimer() {
+    if (this._autoStopTimer) {
+      clearInterval(this._autoStopTimer);
+      this._autoStopTimer = null;
+    }
+  }
+
+  /** Countdown tick (1 s): while RECORDING with auto-stop on, elapsed ≥ budget
+   *  fires exactly one fleet stop. The fired flag blocks re-entry until the
+   *  stop-all settles (fleetMode flips to IDLE there; a failed stop-all
+   *  surfaces via monitor-error, and the flag clears in finally). */
+  _tickAutoStop() {
+    if (this._autoStopFired) return;
+    if (!this.autoStop.on || this.fleetMode !== 'RECORDING') return;
+    if (this.autoStop.budgetSec === null) return;
+    const active = this.takeManager?.activeTake;
+    if (!active?.startedAt) return;
+    const elapsedSec = (Date.now() - Date.parse(active.startedAt)) / 1000;
+    if (elapsedSec < this.autoStop.budgetSec) return;
+    this._autoStopFired = true;
+    this.emit('fleet-event', {
+      type: 'auto-stop',
+      takeName: active.takeName,
+      elapsedSec: Math.round(elapsedSec),
+      budgetSec: this.autoStop.budgetSec,
+    });
+    this.stopAll()
+      .catch((e) => this.emit('monitor-error', e))
+      .finally(() => { this._autoStopFired = false; });
+  }
+
+  // ---- Tags (M4, T4.1/T4.2: capture + gated load-ready) ----
+
+  /**
+   * Capture a tag on the current take (preset button or explicit label).
+   * The anchor TC is the TC master's current `display` TC at press time;
+   * during a recording that is the live chain TC (source `live`, offsets
+   * backfilled when verify settles); otherwise it is the reviewed position
+   * (source `review`). Gating per architecture §3: tag press is live in
+   * RECORDING and in review; FINALIZING refuses (files are finalizing).
+   *
+   * @param {{presetIndex?: number|null, label?: string|null, takeName?: string|null}} opts
+   *   presetIndex: 0..5 (R-19 six buttons; label comes from settings.tagLabels
+   *   unless an explicit label is given). takeName: review-tag a specific
+   *   take; default = the active take.
+   */
+  async captureTag({ presetIndex = null, label = null, takeName = null } = {}) {
+    if (!this.tagManager) throw new Error('captureTag requires an eventStore+eventId (R-43)');
+    let take;
+    if (takeName) {
+      take = this.takeManager.takes.get(takeName);
+      if (!take) throw new Error(`unknown take: ${takeName}`);
+    } else {
+      take = this.takeManager.activeTake;
+      if (!take) throw new Error('no take to tag — pass takeName (review) or start a recording first');
+    }
+    if (take.status === TAKE_STATUS.FINALIZING) {
+      throw new Error('cannot tag during FINALIZING (files finalizing)');
+    }
+    const source = take.status === TAKE_STATUS.RECORDING ? TAG_SOURCES.LIVE : TAG_SOURCES.REVIEW;
+
+    let resolvedLabel = label;
+    if (presetIndex !== null) {
+      if (!Number.isInteger(presetIndex) || presetIndex < 0 || presetIndex >= PRESET_COUNT) {
+        throw new Error(`presetIndex must be 0..${PRESET_COUNT - 1} (got ${JSON.stringify(presetIndex)})`);
+      }
+      resolvedLabel = label ?? this.tagLabels[presetIndex] ?? '';
+    }
+    if (typeof resolvedLabel !== 'string' || resolvedLabel.length === 0) {
+      throw new Error('tag capture requires a label (preset labels live in settings.tagLabels)');
+    }
+
+    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const tcJson = await master.getTimecode();
+    const absTc = tcJson?.display;
+    const masterUid = this._uid(master);
+    const masterDeck = take.decks.find((d) => d.uniqueId === masterUid) ?? take.decks[0];
+    let fps = take.decks.find((d) => d.fps)?.fps ?? null;
+    if (fps === null) {
+      try { fps = await master.getFps(); } catch { fps = null; }
+    }
+    const result = await this.tagManager.capture({
+      take,
+      absTc,
+      label: resolvedLabel,
+      presetLabelId: presetIndex,
+      source,
+      takeFile: masterDeck?.commandedClip ?? null,
+      fps,
+    });
+    this.emit('fleet-event', { type: result.duplicate ? 'tag-duplicate' : 'tag-captured', tag: result.tag });
+    return result;
+  }
+
+  /**
+   * Tag-click load-ready (T4.2 / D-21 / D-22 / R-21): seek the fleet to
+   * `tag − preRollSec` and enter READY — but ONLY when the fleet is not
+   * recording or playing (during rec/play the click does not seek). The
+   * target is clamped into the take's own TC bounds (D-22: never fall through
+   * to an adjacent take). PLAY still starts playback explicitly (R-47);
+   * this never auto-plays.
+   * @returns {Promise<{seeked: boolean, targetTc?: string, loaded?: object, reason?: string}>}
+   */
+  async loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    if (!this.tagManager) throw new Error('loadTag requires an eventStore+eventId');
+    const tag = this.tagManager.get(tagId);
+    if (!tag) throw new Error(`unknown tag: ${tagId}`);
+    if (tag.deleted) throw new Error(`tag is deleted: ${tagId}`);
+    const take = this.takeManager?.takes.get(tag.takeId);
+    if (!take) throw new Error(`take not loaded (startup recovery is M6/T6.1): ${tag.takeId}`);
+    // D-21: inert during rec/play (mark-ready only — the UI surfaces the reason).
+    if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
+      return { seeked: false, reason: `fleet is ${this.fleetMode}; tag click does not seek (D-21)`, tagId };
+    }
+    if (!take.startTc) {
+      throw new Error(`take ${take.takeName} is not verified yet (no start TC) — load after verify settles`);
+    }
+    const fps = take.decks.find((d) => d.fps)?.fps
+      ?? (await (() => {
+        const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+        return master.getFps();
+      })());
+    const startFrames = tcToFrames(take.startTc, fps);
+    const tagFrames = tcToFrames(tag.absTc, fps);
+    if (startFrames === null || tagFrames === null) throw new Error(`tag load: unparseable TC (start ${take.startTc}, tag ${tag.absTc})`);
+    let endFrames = 0;
+    for (const d of take.decks) {
+      if (d.frameCount && d.fps) endFrames = Math.max(endFrames, d.frameCount);
+    }
+    if (endFrames === 0 && take.commandedDurationSec) endFrames = Math.round(take.commandedDurationSec * fps);
+    const preRollFrames = Math.max(0, Math.round(this.preRollSec * fps));
+    // D-22: clamp into [take start, take end] — never fall through.
+    const lo = startFrames;
+    const hi = endFrames > 0 ? startFrames + endFrames : Number.POSITIVE_INFINITY;
+    const target = Math.min(Math.max(tagFrames - preRollFrames, lo), hi);
+    const targetTc = formatFrames(target, fps);
+
+    const seek = await this.seekFleet({ tc: targetTc, perDeckTimeoutMs });
+    if (!seek.ok) {
+      const detail = seek.failed.map((f) => `${f.uniqueId}: ${f.delta ?? f.error ?? 'miss'}`).join(', ');
+      throw new Error(`tag load seek incomplete (${detail})`);
+    }
+    this.loaded = {
+      tagId,
+      takeName: tag.takeId,
+      targetTc,
+      file: tag.takeFile ? `${tag.takeFile}.mp4` : null,
+      seeked: true,
+    };
+    this._setFleetMode('READY');
+    this.emit('fleet-event', { type: 'tag-loaded', ...this.loaded, results: seek.results });
+    return { seeked: true, targetTc, loaded: this.loaded, results: seek.results };
+  }
+
+  _uid(session) {
+    return session.state.uniqueId ?? session.uniqueId;
+  }
+
+  _findSession(uniqueId) {
+    for (const s of this.sessions.values()) {
+      if (this._uid(s) === uniqueId) return s;
+    }
+    return null;
+  }
+
+  async _readClips(uniqueId) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`no session for unique id ${uniqueId}`);
+    return session.getClips();
+  }
+
+  /**
+   * Participants of a fleet command: every deck except solo ones (R-28).
+   * Auto-fleet rejoin runs at each synchronizing action's call site
+   * (record/seek/play — async, so not here); fleet STOP must never filter
+   * (R-31) — stopAll uses the full session list, not this.
+   */
+  _participants() {
+    return [...this.sessions.values()].filter((s) => !this.isSolo(s));
+  }
+
+  // ---- Per-deck control (T5.2, D-13) ----
+
+  /**
+   * Per-deck transport control. D-13: transport is LIVE only on a solo
+   * deck — on fleet decks the buttons are status readouts and Rec is
+   * impossible. Fleet STOP is the only fleet-wide override (R-31) and goes
+   * through stopAll, never this method.
+   * Actions: `record` {clipName} · `stop` · `play` {speedPct?} · `jog` {tc}.
+   */
+  async deckControl(uniqueId, action, opts = {}) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    if (!DECK_CONTROL_ACTIONS.includes(action)) {
+      throw new Error(`unknown deck control action: ${JSON.stringify(action)} (expected ${DECK_CONTROL_ACTIONS.join(' | ')})`);
+    }
+    if (!this.isSolo(session)) {
+      throw new Error(`deck ${uniqueId} is not solo — transport is status-only on fleet decks (D-13); solo it first, or fleet STOP covers every deck (R-31)`);
+    }
+    const uid = this._uid(session);
+    switch (action) {
+      case 'record': {
+        if (typeof opts.clipName !== 'string' || !opts.clipName) {
+          throw new Error('record requires clipName (string) — solo recordings are named by the caller');
+        }
+        return { uniqueId: uid, action, result: await session.record(opts.clipName) };
+      }
+      case 'stop': {
+        const r = await session.stop();
+        const pb = await session.stopPlayback().catch(() => ({ stopped: null }));
+        return { uniqueId: uid, action, stopped: r.stopped, playbackStopped: pb.stopped };
+      }
+      case 'play':
+        return { uniqueId: uid, action, result: await session.play({ speedPct: opts.speedPct ?? this.fleetSpeedPct }) };
+      case 'jog': {
+        if (typeof opts.tc !== 'string' || !opts.tc) throw new Error('jog requires tc (string HH:MM:SS:FF)');
+        return { uniqueId: uid, action, result: await session.jogTimecode(opts.tc) };
+      }
+      case 'seek': {
+        // TC-addressed scrub commit (M5.5 shuttle, commit-on-release): the
+        // deck's clip table converts TC → timeline, Ethernet `goto` moves it
+        // (the only frame-exact plane), readback verifies the landing.
+        if (typeof opts.tc !== 'string' || !opts.tc) throw new Error('seek requires tc (string HH:MM:SS:FF)');
+        const map = await this._buildMap(session);
+        const target = map.toTimeline(opts.tc);
+        if (target === null) throw new Error(`TC "${opts.tc}" unreadable at ${uid}`);
+        const landed = await session.gotoTimeline(target);
+        return {
+          uniqueId: uid, action,
+          commanded: landed.commanded, landed: landed.landed,
+          delta: landed.landed === null ? null : landed.landed - landed.commanded,
+          ok: landed.landed === landed.commanded,
+        };
+      }
+    }
+  }
+
+  // ---- Roster add/remove (T5.4, R-54) ----
+
+  /**
+   * Add a deck found at an event (R-54 add flow): connect + read state.
+   * The deck participates from the next fleet action, where the pre-take
+   * gate is its participation check (a bad deck degrades or aborts per
+   * D-1). TC-role configuration and the conformance audit (R-46) are
+   * operator/M6 concerns. Runtime join — persisting to the settings
+   * roster is the settings writer's job (MENU/M6).
+   */
+  async addDeck({ uniqueId = null, name = null, host, ethPort = 9993, restPort = 80 }, { timeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    if (!host) throw new Error('addDeck requires host');
+    for (const s of this.sessions.values()) {
+      const clash = (uniqueId && this._uid(s) === uniqueId) || (!uniqueId && s.host === host);
+      if (clash) throw new Error(`deck already in roster: ${host} (${this._uid(s) ?? 'no unique id yet'})`);
+    }
+    const key = uniqueId || name || `${host}:${ethPort}`;
+    const session = new DeckSession({ uniqueId, name, host, ethPort, restPort });
+    session.on('state', (snap) => this.emit('deck-state', snap));
+    this.sessions.set(key, session);
+    this.monitor.addSession(session);
+    try {
+      await withTimeout(session.connect(), timeoutMs, `connect ${host}`);
+    } catch (e) {
+      // The session stays registered (its reconnect loop owns it), but the
+      // add is reported loudly — never a silent partial join.
+      this.emit('fleet-event', { type: 'deck-add-failed', key, host, error: e.message });
+      throw e;
+    }
+    this.emit('fleet-event', { type: 'deck-added', key, uniqueId: this._uid(session), host });
+    return { key, uniqueId: this._uid(session), connected: true };
+  }
+
+  /**
+   * Remove (decommission) a deck. R-54: reconcile any in-flight take —
+   * best-effort stop the deck if it is recording (never leave an orphan),
+   * flag the take degraded with the removal reason, then drop the session
+   * from roster + monitor.
+   */
+  async removeDeck(uniqueId, { reason = 'decommissioned', timeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    let key = null;
+    let session = null;
+    for (const [k, s] of this.sessions) {
+      if (this._uid(s) === uniqueId || k === uniqueId) { key = k; session = s; break; }
+    }
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    const uid = this._uid(session);
+    let reconciled = null;
+    const active = this.takeManager?.activeTake;
+    if (active && active.decks.some((d) => d.uniqueId === uid)) {
+      await withTimeout(session.stop(), timeoutMs, `stop ${uid}`).catch(() => {});
+      reconciled = await this.takeManager.reconcileDeckRemoval(active.takeName, uid, reason).catch(() => null);
+    }
+    this.monitor.removeSession(session);
+    this.sessions.delete(key);
+    this.solo.delete(uid);
+    this.autoFleet.delete(uid);
+    await session.close().catch(() => {});
+    this.emit('fleet-event', { type: 'deck-removed', uniqueId: uid, key, reconciled: reconciled !== null });
+    return { uniqueId: uid, removed: true, reconciled: reconciled !== null };
+  }
+
+  /**
+   * Connect all sessions concurrently (one failure never blocks the others —
+   * sessions keep their own reconnect loops).
+   * @returns {Promise<Array<{key: string, ok: boolean, error?: string}>>}
+   */
+  async start() {
+    const results = await Promise.all(
+      [...this.sessions.entries()].map(async ([key, session]) => {
+        try {
+          await session.connect();
+          return { key, ok: true };
+        } catch (e) {
+          return { key, ok: false, error: e.message };
+        }
+      })
+    );
+    // Seed the take counter past persisted take names (naming uniqueness
+    // across daemon sessions — TakeManager.highestPersistedTakeNumber).
+    if (this.takeManager && this.matchState.event) {
+      const max = await this.takeManager.highestPersistedTakeNumber(this.matchState);
+      if (max + 1 > this.matchState.take) this.matchState.take = max + 1;
+    }
+    this.monitor.start();
+    this._startAutoStopTimer();
+    this.emit('started', results);
+    return results;
+  }
+
+  /** Immutable snapshot for GET /api/state and WS subscribers. */
+  snapshot() {
+    return {
+      fleetMode: this.fleetMode,
+      mode: this.mode,
+      fleetSpeedPct: this.fleetSpeedPct,
+      generatedAt: new Date().toISOString(),
+      decks: [...this.sessions.values()].map((s) => ({ ...s.snapshot(), solo: this.isSolo(s), autoFleet: this.isAutoFleet(s) })),
+      tc: this.monitor.snapshot(),
+      take: this.takeManager ? (this.takeManager.activeTake ? { ...this.takeManager.activeTake } : null) : null,
+      loaded: this.loaded,
+      tags: this.tagManager ? this.tagManager.snapshot() : null,
+      match: { ...this.matchState },
+      autoStop: this.autoStopSnapshot(),
+      tcMasterDeckId: this.tcMasterDeckId,
+      settings: { tagLabels: this.tagLabels, preRollSec: this.preRollSec },
+    };
+  }
+
+  _setFleetMode(next) {
+    if (this.fleetMode === next) return;
+    this.fleetMode = next;
+    this.emit('fleet-mode', { fleetMode: next });
+  }
+
+  // ---- Pre-take gate (T2.3, tiered per D-1 / R-41) ----
+
+  /**
+   * Run the pre-take gate over `participants`.
+   *
+   * Steady state: monitor freshness (< STEADY_FRESHNESS_MS since last verified
+   * lockstep) + every participant healthy on the last sample.
+   * Cold start / after fault / after idle (or never-fresh monitor): the full
+   * two-sample gate `fullGateGapMs` apart — advancing + lockstep on both.
+   *
+   * Tiered failure (D-1): TC master bad → abort (override available);
+   * participant (slave) bad → proceed, take marked DEGRADED k/n at creation;
+   * spread bad → abort by default, override proceeds degraded.
+   *
+   * @param {{participants: DeckSession[], coldStart?: boolean, override?: boolean,
+   *          fullGateGapMs?: number}} opts
+   * @returns {Promise<{verdict: 'proceed'|'abort', mode: 'freshness'|'full', degraded: boolean,
+   *   badDecks: string[], spreadSec: number|null, overrideUsed: boolean, reason: string|null}>}
+   */
+  async runPreTakeGate({ participants, coldStart = false, override = false, fullGateGapMs = FULL_GATE_GAP_MS } = {}) {
+    if (!Array.isArray(participants) || participants.length === 0) {
+      throw new Error('gate requires at least one participant');
+    }
+    let mode;
+    let badDecks = [];
+    let spreadSec = null;
+
+    if (!coldStart && this.monitor.isFresh(STEADY_FRESHNESS_MS)) {
+      mode = 'freshness';
+      const snap = this.monitor.snapshot();
+      badDecks = participants
+        .filter((s) => {
+          const e = snap.decks.find((d) => d.uniqueId === this._uid(s));
+          return !e || e.health !== HEALTH.OK;
+        })
+        .map((s) => this._uid(s));
+      spreadSec = snap.lastSpreadSec;
+    } else {
+      mode = 'full';
+      const { first, second } = await this.monitor.sampleTwice({ gapMs: fullGateGapMs });
+      const byUid = (results) => new Map(results.map((r) => [r.uniqueId, r]));
+      const f = byUid(first.results);
+      const s2 = byUid(second.results);
+      badDecks = [];
+      for (const p of participants) {
+        const uid = this._uid(p);
+        const a = f.get(uid);
+        const b = s2.get(uid);
+        const readable = (e) => e && (e.health === HEALTH.OK || e.health === HEALTH.UNKNOWN);
+        const advancing = a && b && a.seconds !== null && b.seconds !== null && b.seconds > a.seconds;
+        if (!readable(a) || !readable(b) || !advancing) badDecks.push(uid);
+      }
+      spreadSec = second.lockstep.spreadSec;
+    }
+
+    const toleranceSec = this.monitor.toleranceSec;
+    const masterUid = this.tcMasterDeckId;
+    const masterBad = masterUid ? badDecks.includes(masterUid) : false;
+    const slaveBad = badDecks.filter((u) => u !== masterUid);
+    const spreadBad = spreadSec !== null && spreadSec > toleranceSec;
+
+    const result = {
+      mode,
+      badDecks,
+      spreadSec,
+      overrideUsed: false,
+      reason: null,
+      degraded: false,
+      verdict: 'proceed',
+    };
+    if (masterBad && !override) {
+      result.verdict = 'abort';
+      result.reason = `TC master ${masterUid} unreadable/frozen/offline (D-1: abort; override available)`;
+      return result;
+    }
+    if (spreadBad && !override) {
+      result.verdict = 'abort';
+      result.reason = `TC spread ${(spreadSec * 1000).toFixed(0)} ms > tolerance ${(toleranceSec * 1000) | 0} ms (silent-desync signature; override available)`;
+      return result;
+    }
+    if (masterBad || spreadBad) result.overrideUsed = true;
+    if (slaveBad.length > 0 || masterBad || spreadBad) {
+      result.degraded = true;
+      if (!result.reason) {
+        result.reason = `proceeding DEGRADED ${participants.length - slaveBad.length}/${participants.length} (bad: ${slaveBad.join(', ') || masterUid})`;
+      }
+    }
+    return result;
+  }
+
+  // ---- Fan-out record / stop (T2.2) ----
+
+  /**
+   * Fleet record-all: gate → issue record with explicit clipName
+   * (`{takeName}_{mac4}`, D-9) concurrently → confirm roll per deck by
+   * polling (ack ≠ rolling) → create the take record. Partial-failure policy
+   * (b): healthy decks roll; failed decks are flagged, never abort the take.
+   *
+   * @param {{event?: string, round?: string|number, match?: string|number, take?: string|number,
+   *          commandedDurationSec?: number|null, coldStart?: boolean, overrideGates?: boolean,
+   *          perDeckTimeoutMs?: number, fullGateGapMs?: number}} opts
+   *   event/round/match/take default to the current matchState (Fleet Control
+   *   card / FMS context); an explicit value overrides the default.
+   */
+  async recordAll(opts) {
+    const {
+      event = this.matchState.event,
+      round = this.matchState.round,
+      match = this.matchState.match,
+      take = this.matchState.take,
+      commandedDurationSec = null,
+      coldStart = false,
+      overrideGates = false,
+      perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS,
+      fullGateGapMs = FULL_GATE_GAP_MS,
+    } = opts || {};
+    if (!event) throw new Error('recordAll requires an event name — set settings.eventName/eventId (Fleet Control card or SET modal)');
+    if (this.fleetMode === 'RECORDING') throw new Error('fleet is already RECORDING');
+    if (!this.takeManager) {
+      throw new Error('recordAll requires an eventStore+eventId (persistence is not optional, R-43)');
+    }
+    await this._rejoinAutoFleet('record'); // R-29: record-start synchronizes
+    const participants = this._participants();
+    if (participants.length === 0) throw new Error('no decks in roster');
+
+    const gate = await this.runPreTakeGate({ participants, coldStart, override: overrideGates, fullGateGapMs });
+    if (gate.verdict !== 'proceed') {
+      this.emit('fleet-event', { type: 'gate-abort', gate });
+      return { ok: false, gate, take: null, results: [] };
+    }
+
+    const takeRecord = await this.takeManager.createTake({
+      event, round, match, take,
+      participants: participants.map((s) => ({ uniqueId: this._uid(s), name: s.state.name })),
+      gate,
+      commandedDurationSec,
+    });
+    // The next fleet REC is the next take in this match (take 1 is the first).
+    if (take === this.matchState.take) this.matchState.take += 1;
+
+    // Issue concurrently: one in-flight command per deck (architecture §1.1).
+    const settled = await Promise.allSettled(
+      participants.map(async (session) => {
+        const uid = this._uid(session);
+        const clipName = deckClipName(takeRecord.takeName, uid);
+        const r = await withTimeout(session.record(clipName), perDeckTimeoutMs, `record ${clipName}`);
+        return { uniqueId: uid, rolled: r.rolled, rollMs: r.ms };
+      })
+    );
+    const results = settled.map((r, i) => (
+      r.status === 'fulfilled'
+        ? r.value
+        : { uniqueId: this._uid(participants[i]), rolled: false, error: r.reason?.message ?? String(r.reason) }
+    ));
+    await this.takeManager.markRollResults(takeRecord.takeName, results);
+
+    const rolledCount = results.filter((r) => r.rolled).length;
+    if (rolledCount > 0) {
+      this._setFleetMode('RECORDING');
+      this.loaded = null; // a new recording supersedes any loaded tag state
+    }
+    this.emit('fleet-event', { type: 'record-all', take: takeRecord.takeName, results, gate });
+    return {
+      ok: rolledCount > 0,
+      gate,
+      take: { ...takeRecord },
+      results,
+      rolledCount,
+      failedCount: results.length - rolledCount,
+    };
+  }
+
+  /**
+   * Fleet stop-all. R-31: stop applies to EVERY deck, solo or not — this path
+   * must never filter participants. Verifies each stop by readback; decks that
+   * did not verify are flagged STILL RECORDING (escalation/alarm is M6/T6.2,
+   * R-42 — never leave a deck recording). Finalizes the active take; post-take
+   * verify runs async and never blocks this call.
+   */
+  async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000 } = {}) {
+    this._stopWatcher();
+    const sessions = [...this.sessions.values()]; // everyone — no solo filter (R-31)
+    const settled = await Promise.allSettled(
+      sessions.map(async (session) => {
+        const uid = this._uid(session);
+        // One stop endpoint halts recording AND playback; both sides are
+        // verified by readback (recording via record state, playback via
+        // play state). A failure on either side flags the deck.
+        const r = await withTimeout(session.stop(), perDeckTimeoutMs, `stop ${uid}`);
+        const pb = await withTimeout(session.stopPlayback(), perDeckTimeoutMs, `stopPlayback ${uid}`)
+          .catch(() => ({ stopped: null }));
+        // Restore preview so the deck's `display` TC returns to the live
+        // chain TC. Findings §14: a positioned/stopped deck reads a frozen
+        // position TC — without this the LCD readout and the monitor's
+        // advancing check stay stale after every take. Best effort per
+        // policy (b): a failed restore is flagged in the result, not fatal.
+        const pv = await withTimeout(session.previewEnable(true), perDeckTimeoutMs, `preview ${uid}`)
+          .then(() => true)
+          .catch(() => false);
+        return { uniqueId: uid, stopped: r.stopped, playbackStopped: pb.stopped, previewRestored: pv };
+      })
+    );
+    const results = settled.map((r, i) => (
+      r.status === 'fulfilled'
+        ? r.value
+        : { uniqueId: this._uid(sessions[i]), stopped: false, error: r.reason?.message ?? String(r.reason) }
+    ));
+    const stillRecording = results.filter((r) => r.stopped !== true).map((r) => r.uniqueId);
+    if (stillRecording.length > 0) {
+      this.emit('fleet-event', { type: 'still-recording', uniqueIds: stillRecording });
+    }
+    // D-2/R-47: bounded playranges are cleared after play — a stop ends the
+    // play, so clear here too (best effort; next playTake re-bounds anyway).
+    await this.clearPlayRanges().catch(() => {});
+
+    const active = this.takeManager?.activeTake;
+    if (active) {
+      await this.takeManager.finalize(active.takeName, { commandedDurationSec: active.commandedDurationSec, verifyDelayMs });
+    }
+    this.loaded = null;
+    this._setFleetMode('IDLE');
+    this.emit('fleet-event', { type: 'stop-all', results, stillRecording });
+    return { results, stillRecording };
+  }
+
+  // ---- Seek / play / speed (M3, T3.1–T3.4) ----
+
+  /**
+   * Build a fresh TC→timeline map for one deck (R-08 normalization).
+   * The map is piecewise-linear over the deck's clip table (inTimecode ↔
+   * timelineIn pairs — the only bridge between chain TC and timeline frames;
+   * findings §1/§5). Clip tables go stale after every recording (timeline
+   * rebuild, findings §11) → rebuild before every fleet seek. The goto itself
+   * rides the Ethernet plane (the only frame-exact one) and is verified by
+   * readback; the map only converts coordinates.
+   * @param {DeckSession} session
+   * @param {Array} [clips] optional pre-fetched clip table (reused by callers
+   *   that already waited for a specific clip to appear)
+   * @returns {Promise<import('../shared/position-map.js').TcTimelineMap>}
+   */
+  async _buildMap(session, clips = null) {
+    const fps = await session.getFps();
+    const table = clips ?? (await session.getTimeline());
+    return new TcTimelineMap({ clips: table, fps });
+  }
+
+  /**
+   * Wait until a deck's /timelines/0 publishes a fully usable entry for this
+   * deck's take clip; return {entry, maxTl} (maxTl = the table's timeline
+   * end). Bench 2026-12-08 (slave decks): the timeline rebuild publishes the
+   * clip entry (inTimecode + frameCount) BEFORE assigning timelineIn — a map
+   * built from that partial table skips the entry and TC lookups fall through
+   * to the stale table end (in == out). The entry's own timelineIn is also
+   * the only reliable in-point: the take clip does NOT necessarily land at
+   * the timeline end (bench: the newest take sat mid-table — timeline order
+   * is not chronological), and the fleet-wide startTc is not this deck's
+   * clip in-TC (decks roll up to 1 s apart).
+   *
+   * Match: inTimecode === deck.startTc (verified equal to the /clips
+   * startTimecode on all four bench decks) + frameCount when known + finite
+   * timelineIn. Most recent placement wins among matches. Fails loudly at
+   * the timeout (policy b: per deck).
+   */
+  async _waitTakeClip(session, deckEntry, { timeoutMs = 15000, pollMs = 400 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const clips = await session.getTimeline();
+      const matches = clips.filter((c) =>
+        c.inTimecode === deckEntry.startTc &&
+        (deckEntry.frameCount == null || c.frameCount === deckEntry.frameCount) &&
+        Number.isFinite(c.timelineIn));
+      if (matches.length > 0) {
+        const entry = matches.reduce((a, b) => (b.timelineIn > a.timelineIn ? b : a));
+        const maxTl = clips.reduce(
+          (m, c) => (Number.isFinite(c.timelineIn) ? Math.max(m, c.timelineIn + (c.frameCount || 0)) : m), 0);
+        return { entry, maxTl };
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`take clip not usable on /timelines/0 after ${timeoutMs} ms: ${deckEntry.commandedClip} (inTc ${deckEntry.startTc}, ${deckEntry.frameCount} fr)`);
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  /**
+   * Fleet seek to an absolute timecode (the TC master's coordinate). Every
+   * participant rebuilds its clip-table map (fresh read), converts TC →
+   * timeline, clamps into bounds (D-22), then commands Ethernet `goto` — the
+   * only frame-exact plane (findings §1) — and verifies the landing by
+   * readback: the deck, not the arithmetic, is the source of truth. Policy
+   * (b): one bad deck never blocks the others.
+   *
+   * @param {{tc: string, bounds?: {inFrames: number, outFrames: number}, perDeckTimeoutMs?: number}} opts
+   *   bounds clamps the target into the take (D-22: never fall through).
+   */
+  async seekFleet({ tc, bounds = null, perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    if (!tc) throw new Error('seekFleet requires a target timecode');
+    await this._rejoinAutoFleet('seek'); // R-29: seek-at-TC synchronizes
+    const participants = this._participants();
+    if (participants.length === 0) throw new Error('no participating decks (all solo?)');
+    const settled = await Promise.allSettled(
+      participants.map(async (session) => {
+        const uid = this._uid(session);
+        const map = await withTimeout(this._buildMap(session), perDeckTimeoutMs, `map ${uid}`);
+        let target = map.toTimeline(tc);
+        if (target === null) throw new Error(`TC "${tc}" unreadable at ${uid}`);
+        if (bounds) target = map.clamp(target, bounds.inFrames, bounds.outFrames);
+        const landed = await withTimeout(session.gotoTimeline(target), perDeckTimeoutMs, `goto ${uid}`);
+        const delta = landed.landed === null ? null : landed.landed - landed.commanded;
+        return {
+          uniqueId: uid,
+          commanded: landed.commanded,
+          landed: landed.landed,
+          delta,
+          // Frame-exact acceptance: the timeline readback equals the command.
+          ok: landed.landed === landed.commanded,
+        };
+      })
+    );
+    const results = settled.map((r, i) => (
+      r.status === 'fulfilled'
+        ? r.value
+        : { uniqueId: this._uid(participants[i]), ok: false, error: r.reason?.message ?? String(r.reason) }
+    ));
+    this.emit('fleet-event', { type: 'seek', tc, results });
+    return { results, ok: results.every((r) => r.ok), failed: results.filter((r) => !r.ok) };
+  }
+
+  /**
+   * Play one take fleet-wide (R-47/D-2: one take per PLAY, never crossing
+   * into the next recording). Per deck: anchor → seek to the take in-point →
+   * bound the playrange to the take → play at the fleet speed → verify the
+   * play state by readback. Starts the end-of-playback watcher.
+   *
+   * @param {{takeName?: string, speedPct?: number, perDeckTimeoutMs?: number}} opts
+   *   takeName omitted = play the currently loaded take (the UI's PLAY contract);
+   *   nothing loaded refuses loudly instead of guessing a take.
+   */
+  async playTake({ takeName = null, speedPct = null, perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    const name = takeName ?? this.loaded?.takeName ?? null;
+    if (!name) throw new Error('play needs takeName, or a loaded take (load a tag first)');
+    const take = this.takeManager?.takes.get(name);
+    if (!take) throw new Error(`unknown take: ${name}`);
+    if (!take.startTc) throw new Error(`take ${name} has no start TC yet (post-take verify pending)`);
+    if (this.fleetMode === 'RECORDING') throw new Error('cannot play while RECORDING');
+    const speed = speedPct ?? this.fleetSpeedPct;
+    await this._rejoinAutoFleet('play'); // R-29: play-at-TC synchronizes
+    const participants = this._participants();
+    if (participants.length === 0) throw new Error('no participating decks (all solo?)');
+    this.loaded = null; // PLAYING supersedes the READY-to-play state
+
+    const settled = await Promise.allSettled(
+      participants.map(async (session) => {
+        const uid = this._uid(session);
+        const deck = take.decks.find((d) => d.uniqueId === uid);
+        if (!deck) throw new Error(`no deck record for ${uid} in take ${name}`);
+        // The take clip's own timeline entry is the in-point (bench
+        // 2026-12-08): wait for /timelines/0 to publish it fully, then bound
+        // the playrange from its timelineIn — no TC→timeline conversion, no
+        // timeline-order assumptions, no fleet-startTc gap lookups.
+        const { entry, maxTl } = await this._waitTakeClip(session, deck);
+        const fps = await session.getFps();
+        const frames = deck.frameCount ?? (take.commandedDurationSec ? Math.round(take.commandedDurationSec * fps) : null);
+        const inFrames = entry.timelineIn;
+        // D-22 clamp against the same fetched table; the verified clip's own
+        // end wins when it is shorter than the commanded duration.
+        const outFrames = frames ? Math.min(inFrames + frames, maxTl) : undefined;
+        if (outFrames !== undefined) {
+          await withTimeout(session.playrangeSetTimeline(inFrames, outFrames), perDeckTimeoutMs, `playrange ${uid}`);
+        }
+        await withTimeout(session.gotoTimeline(inFrames), perDeckTimeoutMs, `goto ${uid}`);
+        await withTimeout(session.play({ speedPct: speed }), perDeckTimeoutMs, `play ${uid}`);
+        // Verify playback actually started (readback, not ack).
+        const deadline = Date.now() + 3000;
+        let playing = false;
+        while (Date.now() < deadline) {
+          try {
+            playing = await session.isPlaying();
+            if (playing) break;
+          } catch { /* keep polling */ }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return { uniqueId: uid, inFrames, outFrames: outFrames ?? null, playing };
+      })
+    );
+    const results = settled.map((r, i) => (
+      r.status === 'fulfilled'
+        ? r.value
+        : { uniqueId: this._uid(participants[i]), playing: false, error: r.reason?.message ?? String(r.reason) }
+    ));
+    const started = results.filter((r) => r.playing);
+    if (started.length > 0) {
+      this._setFleetMode('PLAYING');
+      this._watchedDecks = new Set(started.map((r) => r.uniqueId));
+      this._startWatcher();
+    }
+    this.emit('fleet-event', { type: 'play', takeName, speed, results });
+    return { ok: started.length > 0, results, started: started.length, failed: results.length - started.length };
+  }
+
+  /**
+   * Operator-explicit fleet-wide preview restore (M5.5 field ops): the
+   * frozen stopped+positioned trap (findings §14) can be entered outside
+   * stopAll/playback-end (e.g. decks left positioned by an earlier session),
+   * so the operator needs a way to restore live readouts through the
+   * daemon's own sessions — never a competing socket (one persistent socket
+   * per deck). NOT automatic at boot: a reviewed position's readout is
+   * intentional (plan §4.4).
+   */
+  async restorePreviewFleet() {
+    return this._restorePreview([...this.sessions.values()].map((s) => this._uid(s)));
+  }
+
+  /**
+   * Best-effort preview restore (findings §14): a stopped + positioned deck
+   * reads a frozen position TC; `preview: enable: true` brings the live
+   * chain TC back (position preserved). Policy (b): per-deck failures are
+   * reported in the returned map, never fatal to the caller.
+   * @param {string[]} uniqueIds
+   * @returns {Promise<Object<string, boolean>>} uid → restored
+   */
+  async _restorePreview(uniqueIds) {
+    const out = {};
+    for (const uid of uniqueIds) {
+      const session = this._findSession(uid);
+      if (!session) continue;
+      try {
+        await withTimeout(session.previewEnable(true), DEFAULT_DECK_TIMEOUT_MS, `preview ${uid}`);
+        out[uid] = true;
+      } catch {
+        out[uid] = false;
+      }
+    }
+    return out;
+  }
+
+  /** Clear bounded playranges on every deck (D-2: cleared after play). */
+  async clearPlayRanges() {
+    const results = await Promise.allSettled(
+      [...this.sessions.values()].map(async (session) => {
+        await session.playrangeClear();
+        return { uniqueId: this._uid(session), cleared: true };
+      })
+    );
+    return results.map((r) => (r.status === 'fulfilled' ? r.value : { error: r.reason?.message }));
+  }
+
+  /**
+   * End-of-playback watcher (T3.4/R-47): polls the decks that started playing
+   * until none report playing, then clears playranges and returns the fleet
+   * to IDLE. E-8's preview-vs-stopped nuance is bench-pending; `isPlaying()`
+   * (Output mode with non-zero speed) is the detection signal for now.
+   */
+  _startWatcher() {
+    if (this._watcher) return;
+    this._watcher = setInterval(async () => {
+      try {
+        const probes = await Promise.allSettled(
+          [...this.sessions.values()]
+            .filter((s) => this._watchedDecks.has(this._uid(s)))
+            .map(async (session) => ({ uniqueId: this._uid(session), playing: await session.isPlaying() }))
+        );
+        const states = probes
+          .filter((r) => r.status === 'fulfilled')
+          .map((r) => r.value);
+        if (states.length > 0 && states.every((s) => s.playing === false)) {
+          this._stopWatcher();
+          await this.clearPlayRanges().catch(() => {});
+          // Natural playback end leaves the decks stopped + positioned →
+          // frozen position TC (findings §14); restore preview so the
+          // readouts return to the live chain TC (same restore stopAll does).
+          const preview = await this._restorePreview(states.map((s) => s.uniqueId));
+          this.loaded = null;
+          this._setFleetMode('IDLE');
+          this.emit('fleet-event', { type: 'playback-ended', decks: states.map((s) => s.uniqueId), preview });
+        }
+      } catch (e) {
+        this.emit('monitor-error', e); // watcher failures are loud, never silent
+      }
+    }, 250);
+    this._watcher.unref?.();
+  }
+
+  _stopWatcher() {
+    if (this._watcher) {
+      clearInterval(this._watcher);
+      this._watcher = null;
+    }
+    this._watchedDecks = new Set();
+  }
+
+  /** Close every session, stop the monitor and watcher, settle pending verifies. */
+  async stop() {
+    this._stopAutoStopTimer();
+    this._stopWatcher();
+    this.monitor.stop();
+    await Promise.all([...this.sessions.values()].map((s) => s.close()));
+    await this.takeManager?.settle();
+    // Tag backfills are event-store writes kicked off by verify — settle
+    // them last so persistence never outlives the shutdown.
+    if (this._backfills.size > 0) await Promise.allSettled([...this._backfills]);
+  }
+}
+
+export { TAKE_STATUS };

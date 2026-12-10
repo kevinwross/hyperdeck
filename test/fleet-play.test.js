@@ -1,0 +1,202 @@
+// M3 sim gate: seek frame-exactness, one-take-per-play with end detection,
+// fleet speed (incl. mid-play change), solo masking with fleet-stop override
+// (R-31), and solo stop-at-clip-end without advancing (R-32).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startFakeFleet } from '../tools/fake-deck-server.js';
+import { FleetOrchestrator } from '../src/daemon/fleet-orchestrator.js';
+import { EventStore } from '../src/daemon/event-store.js';
+import { tcToFrames, formatFrames } from '../src/shared/tc.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeout = 10000, interval = 50 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > timeout) throw new Error('waitFor timed out');
+    await sleep(interval);
+  }
+}
+
+async function boot(t, { decks = 2 } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-m3-'));
+  const fleet = await startFakeFleet({ decks });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const orch = new FleetOrchestrator({
+    roster, mode: 'simulate', eventStore, eventId: 'test-event', monitorIntervalMs: 200,
+  });
+  await orch.start();
+  t.after(async () => {
+    await orch.stop();
+    await fleet.stop();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await waitFor(() => orch.monitor.isFresh(2000));
+  const sessions = [...orch.sessions.values()];
+  return { fleet, orch, eventStore, sessions, uids: fleet.decks.map((d) => d.uniqueId) };
+}
+
+/** Record → stop → settle, returning the verified take (has startTc + frameCounts). */
+async function makeTake(orch, { event = 'ev', round = 'r', match = 1, take = 1, runMs = 700 } = {}) {
+  const rec = await orch.recordAll({ event, round, match, take, commandedDurationSec: runMs / 1000 });
+  assert.equal(rec.ok, true, 'recordAll must roll');
+  await sleep(runMs);
+  const stop = await orch.stopAll({ verifyDelayMs: 50 });
+  assert.deepEqual(stop.stillRecording, []);
+  await orch.takeManager.settle();
+  const finalized = orch.takeManager.takes.get(rec.take.takeName);
+  assert.ok(finalized.startTc, 'verified take must carry startTc');
+  return finalized;
+}
+
+test('seekFleet lands frame-exact on every deck (clip-table map + Ethernet goto + readback)', async (t) => {
+  const { orch, sessions } = await boot(t);
+  // The map is built from the clip table — a take must exist first.
+  const take = await makeTake(orch, { runMs: 700 });
+  const startTcFrames = tcToFrames(take.startTc, 60);
+
+  // Target = the take's start TC → every deck lands exactly on its clip's
+  // timeline in-point (delta 0 = frame-exact landing).
+  const seek = await orch.seekFleet({ tc: take.startTc });
+  assert.equal(seek.ok, true, `all decks must land frame-exact: ${JSON.stringify(seek.failed)}`);
+  assert.ok(seek.results.every((r) => r.delta === 0));
+
+  // Target 2 s past the (≈0.7 s) clip → clamped to the table's out-edge
+  // (D-22: never fall through), and the clamped command still lands exact.
+  const pastEnd = formatFrames(startTcFrames + 120, 60);
+  const seek2 = await orch.seekFleet({ tc: pastEnd });
+  assert.equal(seek2.ok, true, `clamped seek must land exact: ${JSON.stringify(seek2.failed)}`);
+  for (const r of seek2.results) {
+    assert.equal(r.delta, 0, `deck ${r.uniqueId} must land exactly`);
+  }
+});
+
+test('playTake: bounded one-take play, end detected, playrange cleared after (R-47/D-2)', async (t) => {
+  const { orch, sessions } = await boot(t);
+  const take = await makeTake(orch);
+
+  const events = [];
+  orch.on('fleet-event', (e) => events.push(e));
+
+  const play = await orch.playTake({ takeName: take.takeName });
+  assert.equal(play.ok, true);
+  assert.equal(play.started, sessions.length);
+  assert.equal(orch.fleetMode, 'PLAYING');
+
+  // Bounded: a playrange exists on every deck and brackets the take in-point.
+  for (const s of sessions) {
+    const pr = await s.getPlayRange();
+    assert.ok(pr && Number.isFinite(pr.timelineIn) && pr.timelineOut > pr.timelineIn,
+      `deck must carry a bounded playrange, got ${JSON.stringify(pr)}`);
+    assert.equal((await s.isPlaying()), true);
+  }
+
+  // End-of-playback: the take is ~0.7 s long; the watcher must detect the
+  // return to not-playing, clear the playranges, and return the fleet to IDLE.
+  await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+  assert.ok(events.some((e) => e.type === 'playback-ended'), 'playback-ended must be emitted');
+  for (const s of sessions) {
+    assert.equal(await s.getPlayRange(), null, 'playrange must be cleared after play');
+    assert.equal(await s.isPlaying(), false);
+  }
+});
+
+test('playTake without takeName plays the loaded take; refuses loudly with nothing loaded', async (t) => {
+  const { orch, sessions } = await boot(t);
+  const take = await makeTake(orch);
+
+  // Name omitted with nothing loaded: refuse, never guess a take.
+  await assert.rejects(() => orch.playTake({}), /play needs takeName, or a loaded take/);
+
+  // The UI's PLAY contract, over the API: an omitted name plays the loaded take.
+  orch.loaded = { tagId: 't1', takeName: take.takeName, targetTc: take.startTc, file: null, seeked: true };
+  const play = await orch.playTake({});
+  assert.equal(play.ok, true);
+  assert.equal(play.started, sessions.length);
+  await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+});
+
+test('fleet speed: presets apply fleet-wide; mid-play change takes effect (R-22/E-9)', async (t) => {
+  const { orch, sessions } = await boot(t);
+  const take = await makeTake(orch, { runMs: 2500 }); // long enough to observe speed
+
+  const play = await orch.playTake({ takeName: take.takeName, speedPct: 50 });
+  assert.equal(play.ok, true);
+  for (const s of sessions) {
+    const pb = await s.getPlayback();
+    assert.equal(pb.speed, 0.5, 'slow-mo preset must apply');
+  }
+  // Position advances at half rate: ~9 frames in 300 ms (tolerance ±5).
+  const p1 = (await sessions[0].getPlayback()).position;
+  await sleep(300);
+  const p2 = (await sessions[0].getPlayback()).position;
+  const advanced = p2 - p1;
+  assert.ok(advanced >= 4 && advanced <= 14, `half-speed advance out of range: ${advanced} frames/300ms`);
+
+  // Mid-play change to 2x.
+  const speeds = await orch.setSpeedFleet(200);
+  assert.ok(speeds.every((s) => s.error === undefined || s.playing === true || s.speed !== null));
+  for (const s of sessions) {
+    const pb = await s.getPlayback();
+    assert.equal(pb.speed, 2, 'mid-play speed change must apply fleet-wide');
+  }
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+});
+
+test('solo masks fleet commands; fleet stop still reaches the solo deck (R-28/R-31)', async (t) => {
+  const { orch, uids } = await boot(t);
+  orch.setSolo(uids[0], true);
+  assert.equal(orch.isSolo(orch._findSession(uids[0])), true);
+
+  const seek = await orch.seekFleet({ tc: '00:00:00:00' });
+  assert.equal(seek.results.length, 1, 'solo deck must not receive fleet seeks');
+  assert.equal(seek.results[0].uniqueId, uids[1]);
+
+  const stop = await orch.stopAll({ verifyDelayMs: 50 });
+  assert.equal(stop.results.length, 2, 'fleet stop applies to EVERY deck incl. solo (R-31)');
+  assert.ok(stop.results.some((r) => r.uniqueId === uids[0]));
+
+  // Unknown deck is loud.
+  assert.throws(() => orch.setSolo('NOPE', true), /unknown deck/);
+});
+
+test('R-32: a solo deck playing stops at its clip end and does not advance', async (t) => {
+  const { orch, fleet, sessions } = await boot(t, { decks: 1 });
+  const session = sessions[0];
+  // Two clips on the deck's timeline.
+  await makeTake(orch, { take: 1, runMs: 500 });
+  await makeTake(orch, { take: 2, runMs: 500 });
+  const clips = await session.getTimeline();
+  assert.equal(clips.length, 2, 'two clips must exist on the timeline');
+  const [clip1, clip2] = clips;
+  assert.ok(clip2.timelineIn >= clip1.timelineIn + clip1.frameCount, 'clips must not overlap');
+
+  // Solo the deck, seek to clip 1's start, play single-clip.
+  orch.setSolo(session.state.uniqueId, true);
+  await session.gotoTimeline(clip1.timelineIn);
+  await session.play({ singleClip: true });
+  assert.equal(await session.isPlaying(), true);
+
+  // It must stop at clip 1's end — and STAY there (no advance into clip 2).
+  await waitFor(async () => (await session.isPlaying()) === false, { timeout: 10000 });
+  const clip1End = clip1.timelineIn + clip1.frameCount;
+  const posAtStop = (await session.getPlayback()).position;
+  assert.ok(posAtStop <= clip1End,
+    `must stop at clip end, position ${posAtStop} vs end ${clip1End}`);
+  await sleep(300);
+  const posLater = (await session.getPlayback()).position;
+  assert.equal(posLater, posAtStop, 'a stopped solo deck must NOT advance (R-32)');
+  assert.ok(posLater < clip2.timelineIn + clip2.frameCount || posLater <= clip1End,
+    'position must remain at the clip-1 boundary');
+  void fleet;
+});

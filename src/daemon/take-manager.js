@@ -1,0 +1,381 @@
+// take-manager — take records and post-take verification (architecture §6
+// steps 5–6; T2.4). Persistence goes through the event-store ONLY (boundary);
+// clip readback comes from an injected `readClips(uniqueId)` callback owned by
+// the orchestrator's deck-sessions (take-manager never opens a socket).
+//
+// Verification is asynchronous by design: finalize() records the stop and
+// returns immediately; the verify pass flips the take to verified/degraded in
+// the background (deck servers are single-threaded — verification must never
+// block the stop response or the UI). The post-take gate can only FLAG, never
+// un-record (D-1).
+//
+// Verify checks (fanout-record.js §4 discipline):
+//   - every participant's clip exists with the commanded {takeName}_{mac4}
+//     name — newest match wins when a retake reused the name
+//   - startTimecode present on every clip
+//   - start TCs match across decks within tolerance (compared in SECONDS at
+//     each clip's own rate — units may differ)
+//   - duration vs commanded within max(2 s, 25 %) (§12 rule 3 sanity)
+import { EventEmitter } from 'node:events';
+import { makeTakeName, deckClipName, stripDeckSuffix, mac4FromUniqueId, sanitizeComponent } from '../shared/naming.js';
+import { tcToSeconds } from '../shared/tc.js';
+
+export const TAKE_STATUS = Object.freeze({
+  RECORDING: 'recording',
+  FINALIZING: 'finalizing',
+  VERIFIED: 'verified',
+  DEGRADED: 'degraded',
+  ABORTED: 'aborted',
+});
+
+export const START_TC_TOLERANCE_SEC = 1.0; // same tolerance as the pre-take gate
+
+function durationOffCommand(frameCount, fps, commandedSec) {
+  if (!commandedSec || !fps || !frameCount) return false;
+  const durSec = frameCount / fps;
+  return Math.abs(durSec - commandedSec) > Math.max(2, commandedSec * 0.25);
+}
+
+/**
+ * The newer of two same-named clips. `clipUniqueId` is the deck's monotonic
+ * clip counter (real hardware, bench 2026-12-08) and is decisive when both
+ * entries carry it; entries without it (fixtures) fall back to
+ * startTimecode — zero-padded TC strings order chronologically within a day.
+ */
+function newerClip(a, b) {
+  if (Number.isFinite(a.clipUniqueId) && Number.isFinite(b.clipUniqueId)) {
+    return b.clipUniqueId > a.clipUniqueId ? b : a;
+  }
+  return (b.startTimecode ?? '') > (a.startTimecode ?? '') ? b : a;
+}
+
+export class TakeManager extends EventEmitter {
+  /**
+   * @param {{eventStore: import('./event-store.js').EventStore, eventId: string,
+   *          readClips: (uniqueId: string) => Promise<Array<{filePath: string, clipUniqueId?: number, startTimecode?: string, frameCount?: number, videoFormat?: {name?: string}}>>}} opts
+   */
+  constructor({ eventStore, eventId, readClips }) {
+    super();
+    if (!eventStore || !eventId) throw new Error('TakeManager requires { eventStore, eventId }');
+    if (typeof readClips !== 'function') throw new Error('TakeManager requires a readClips(uniqueId) callback');
+    this.eventStore = eventStore;
+    this.eventId = eventId;
+    this.readClips = readClips;
+    this.takes = new Map(); // takeName → take
+    this._pending = new Set(); // in-flight verify promises (settle() for tests/shutdown)
+  }
+
+  /**
+   * Highest take number persisted for a match context (naming.js grammar:
+   * `{event}_{round}_{match}_{take}`). Take numbering resets per daemon
+   * session while the event log persists — without this seed a restart
+   * reuses take names and persisted tags mis-associate with the new take
+   * (Kevin field report 2026-12-09). Full startup recovery (adopting
+   * in-progress takes) is M6/T6.1; this only keeps take names unique.
+   * @param {{event: string, round: string, match: string|number}} context
+   */
+  async highestPersistedTakeNumber({ event, round, match }) {
+    const prefix = [event, round, match].map((p) => sanitizeComponent(p)).join('_') + '_';
+    let max = 0;
+    for (const rec of await this.eventStore.readAll(this.eventId)) {
+      if (rec.type !== 'take-created') continue;
+      const name = rec.payload?.takeName ?? '';
+      if (!name.startsWith(prefix)) continue;
+      const n = parseInt(name.slice(prefix.length), 10);
+      if (Number.isFinite(n) && n > max) max = n;
+    }
+    return max;
+  }
+
+  get activeTake() {
+    for (const take of this.takes.values()) {
+      if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) return take;
+    }
+    return null;
+  }
+
+  /**
+   * Create a take at roll time (status `recording`) with the expected
+   * per-deck files. `gate` carries the pre-take gate outcome (degraded k/n).
+   * @returns {Promise<object>} the stored take record
+   */
+  async createTake({ event, round, match, take, participants, gate = null, commandedDurationSec = null }) {
+    const takeName = makeTakeName({ event, round, match, take });
+    if (this.takes.has(takeName)) throw new Error(`take already exists: ${takeName}`);
+    const decks = participants.map((p) => {
+      const clipName = deckClipName(takeName, p.uniqueId);
+      return {
+        uniqueId: p.uniqueId,
+        name: p.name ?? p.uniqueId,
+        commandedClip: clipName,
+        expectedFile: `${clipName}.mp4`,
+        rolled: false,
+        file: null,
+        startTc: null,
+        frameCount: null,
+        anomaly: null,
+      };
+    });
+    const record = {
+      id: takeName,
+      takeName,
+      matchId: String(match),
+      status: TAKE_STATUS.RECORDING,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      commandedDurationSec,
+      gate: gate ? { mode: gate.mode, degraded: gate.degraded, badDecks: gate.badDecks } : null,
+      startTc: null,
+      durationFrames: null,
+      decks,
+    };
+    this.takes.set(takeName, record);
+    await this.eventStore.append(this.eventId, 'take-created', {
+      takeName, matchId: record.matchId, commandedDurationSec,
+      decks: decks.map((d) => ({ uniqueId: d.uniqueId, expectedFile: d.expectedFile })),
+      gate: record.gate,
+    });
+    this.emit('take', { ...record, decks: record.decks.map((d) => ({ ...d })) });
+    return record;
+  }
+
+  /** Mark which decks actually rolled (roll confirmation, policy b flagging). */
+  async markRollResults(takeName, results) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    for (const r of results) {
+      const deck = take.decks.find((d) => d.uniqueId === r.uniqueId);
+      if (!deck) continue;
+      deck.rolled = !!r.rolled;
+      if (!r.rolled) deck.anomaly = deck.anomaly || 'roll failed (not confirmed within timeout)';
+    }
+    this.emit('take', { ...take });
+  }
+
+  /**
+   * Stop bookkeeping: mark finalizing, persist, and kick off async verify.
+   * Returns immediately — verify flips status in the background.
+   *
+   * verifyDelayMs: real decks need seconds to finalize a clip after stop
+   * (single-threaded servers; fanout-record.js waits 4 s before readback),
+   * so verify waits that long before reading clips. Tests pass a small value.
+   */
+  async finalize(takeName, { commandedDurationSec = null, verifyDelayMs = 4000 } = {}) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status !== TAKE_STATUS.RECORDING) return take;
+    take.status = TAKE_STATUS.FINALIZING;
+    take.endedAt = new Date().toISOString();
+    if (commandedDurationSec) take.commandedDurationSec = commandedDurationSec;
+    await this.eventStore.append(this.eventId, 'take-stopped', { takeName, endedAt: take.endedAt });
+    this.emit('take', { ...take });
+    const verify = (async () => {
+      if (verifyDelayMs > 0) await new Promise((r) => setTimeout(r, verifyDelayMs));
+      return this._verify(take);
+    })().catch(async (e) => {
+      // Verification infrastructure failure is itself a degrade, never silence.
+      take.status = TAKE_STATUS.DEGRADED;
+      for (const d of take.decks) d.anomaly = d.anomaly || `verify error: ${e.message}`;
+      await this.eventStore.append(this.eventId, 'take-degraded', {
+        takeName, reason: 'verify error', error: e.message,
+      }).catch(() => {});
+      this.emit('take', { ...take });
+    });
+    this._pending.add(verify);
+    verify.finally(() => this._pending.delete(verify));
+    return take;
+  }
+
+  async _verify(take) {
+    const anomalies = [];
+    // Per-deck readback.
+    for (const deck of take.decks) {
+      if (!deck.rolled) {
+        anomalies.push(`${deck.uniqueId}: never rolled`);
+        continue;
+      }
+      let clips;
+      try {
+        clips = await this.readClips(deck.uniqueId);
+      } catch (e) {
+        deck.anomaly = `clip read failed: ${e.message}`;
+        anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
+        continue;
+      }
+      const mac4 = mac4FromUniqueId(deck.uniqueId);
+      // A retake reuses the take name after a daemon restart; the deck keeps
+      // the older clip and renames the new file with a collision suffix
+      // ({takeName}_{mac4}_{NNNN}, bench 2026-12-08). Match both the
+      // commanded name and the deck's rename, then take the newest —
+      // first-match would anchor the take to a stale clip.
+      const matches = clips.filter((c) => {
+        if (typeof c.filePath !== 'string') return false;
+        if (!mac4) return stripDeckSuffix(c.filePath) === take.takeName;
+        const base = c.filePath.replace(/\.[A-Za-z0-9]+$/, '');
+        const prefix = `${take.takeName}_${mac4}`;
+        return base === prefix ||
+          (base.startsWith(`${prefix}_`) && /^\d{4}$/.test(base.slice(prefix.length + 1)));
+      });
+      const clip = matches.length > 0 ? matches.reduce((a, b) => newerClip(a, b)) : null;
+      if (!clip) {
+        deck.anomaly = `clip ${deck.expectedFile} not found on readback`;
+        anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
+        continue;
+      }
+      deck.file = clip.filePath;
+      deck.frameCount = clip.frameCount ?? null;
+      if (!clip.startTimecode) {
+        deck.anomaly = 'startTimecode missing on readback';
+        anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
+        continue;
+      }
+      deck.startTc = clip.startTimecode;
+      const fpsMatch = /p(\d+(?:\.\d+)?)/.exec(clip.videoFormat?.name || '');
+      deck.fps = fpsMatch ? parseFloat(fpsMatch[1]) : null;
+      if (durationOffCommand(clip.frameCount, deck.fps, take.commandedDurationSec)) {
+        deck.anomaly = `duration ${clip.frameCount}fr off commanded ${take.commandedDurationSec}s (§12 rule 3)`;
+        anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
+      }
+    }
+    // Cross-deck start-TC agreement, in seconds at each clip's own rate.
+    // A single-deck take has nothing to compare against: its start TC is
+    // taken as-is (the spread tier is vacuous, like the monitor's).
+    const starts = take.decks.filter((d) => d.startTc && d.fps);
+    if (starts.length >= 1) {
+      const earliest = starts.reduce((a, b) => (tcToSeconds(b.startTc, b.fps) < tcToSeconds(a.startTc, a.fps) ? b : a));
+      take.startTc = earliest.startTc;
+      if (starts.length >= 2) {
+        const secs = starts.map((d) => tcToSeconds(d.startTc, d.fps));
+        const spread = Math.max(...secs) - Math.min(...secs);
+        if (spread > START_TC_TOLERANCE_SEC) {
+          anomalies.push(`start TC spread ${(spread * 1000).toFixed(0)} ms > tolerance ${START_TC_TOLERANCE_SEC * 1000} ms`);
+          for (const d of starts) d.anomaly = d.anomaly || 'start TC divergent across fleet';
+        }
+      }
+    }
+    // Duration readout: the verified clips' own frame counts are the truth
+    // (commanded duration can be null — field round 4, 2026-12-09: verified
+    // takes rendered "—" because durationFrames was never set).
+    const verifiedFrames = take.decks.map((d) => d.frameCount).filter((n) => Number.isFinite(n));
+    if (verifiedFrames.length > 0) take.durationFrames = Math.max(...verifiedFrames);
+    const gateDegraded = !!take.gate?.degraded;
+    take.status = anomalies.length > 0 || gateDegraded ? TAKE_STATUS.DEGRADED : TAKE_STATUS.VERIFIED;
+    await this.eventStore.append(this.eventId,
+      take.status === TAKE_STATUS.VERIFIED ? 'take-verified' : 'take-degraded',
+      {
+        takeName: take.takeName,
+        status: take.status,
+        startTc: take.startTc,
+        anomalies,
+        decks: take.decks.map((d) => ({ uniqueId: d.uniqueId, file: d.file, startTc: d.startTc, frameCount: d.frameCount, anomaly: d.anomaly })),
+      }
+    );
+    this.emit('take', { ...take, decks: take.decks.map((d) => ({ ...d })) });
+    return take;
+  }
+
+  /**
+   * Rebuild the takes map from the persisted event log at boot (field round 4,
+   * 2026-12-09: after a daemon restart the selector lost every verified take
+   * and `play` refused all of them, while tags survived as orphans). Replays
+   * take-created / take-stopped / take-verified / take-degraded in log order.
+   * A take whose verify never landed keeps its stopped status — recovery never
+   * assumes a verify that was not persisted (policy b).
+   * @param {Array<{type: string, ts: string, payload: object}>} events
+   */
+  loadFromEvents(events) {
+    for (const rec of events) {
+      const p = rec.payload ?? {};
+      if (rec.type === 'take-created') {
+        if (this.takes.has(p.takeName)) continue;
+        this.takes.set(p.takeName, {
+          id: p.takeName,
+          takeName: p.takeName,
+          matchId: p.matchId,
+          status: TAKE_STATUS.RECORDING,
+          startedAt: rec.ts,
+          endedAt: null,
+          commandedDurationSec: p.commandedDurationSec ?? null,
+          gate: p.gate ?? null,
+          startTc: null,
+          durationFrames: null,
+          // A verified file is itself the proof of the roll; created-only
+          // takes stay rolled=true too because verify later re-flags decks
+          // whose read failed, so the flag never hides an anomaly.
+          decks: (p.decks ?? []).map((d) => ({
+            uniqueId: d.uniqueId,
+            name: d.uniqueId,
+            commandedClip: d.expectedFile ? d.expectedFile.replace(/\.mp4$/, '') : null,
+            expectedFile: d.expectedFile ?? null,
+            rolled: true,
+            file: null,
+            startTc: null,
+            frameCount: null,
+            anomaly: null,
+          })),
+        });
+      } else if (rec.type === 'take-stopped') {
+        const take = this.takes.get(p.takeName);
+        if (!take) continue;
+        if (take.status === TAKE_STATUS.RECORDING) take.status = TAKE_STATUS.FINALIZING;
+        take.endedAt = p.endedAt ?? take.endedAt;
+      } else if (rec.type === 'take-verified' || rec.type === 'take-degraded') {
+        const take = this.takes.get(p.takeName);
+        if (!take) continue;
+        if (!p.status) {
+          // reconcileDeckRemoval's degrade carries no status/decks — mirror
+          // the live behavior: an in-flight take degrades with the reason.
+          if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) {
+            take.status = TAKE_STATUS.DEGRADED;
+          }
+          continue;
+        }
+        take.status = p.status;
+        take.startTc = p.startTc ?? null;
+        for (const d of p.decks ?? []) {
+          const deck = take.decks.find((x) => x.uniqueId === d.uniqueId);
+          if (!deck) continue;
+          deck.file = d.file ?? deck.file;
+          deck.startTc = d.startTc ?? deck.startTc;
+          deck.frameCount = d.frameCount ?? deck.frameCount;
+          deck.anomaly = d.anomaly ?? deck.anomaly;
+        }
+        const frames = (p.decks ?? []).map((d) => d.frameCount).filter((n) => Number.isFinite(n));
+        if (frames.length > 0) take.durationFrames = Math.max(...frames);
+      }
+    }
+  }
+
+  /** Await all in-flight verify passes (tests; graceful shutdown). */
+  async settle() {
+    while (this._pending.size > 0) {
+      await Promise.allSettled([...this._pending]);
+    }
+  }
+
+  /**
+   * Reconcile a take whose deck was decommissioned mid-take (R-54/T5.4):
+   * flag the deck, degrade an in-flight take with the removal reason, and
+   * persist the reconcile. A later verify pass still runs its own readback
+   * (the removed deck's clip read fails → anomaly → degraded); this makes
+   * the degrade immediate and names the cause.
+   * @returns {Promise<object|null>} the updated take, or null when the take
+   *   or deck is unknown to it (nothing to reconcile)
+   */
+  async reconcileDeckRemoval(takeName, uniqueId, reason) {
+    const take = this.takes.get(takeName);
+    if (!take) return null;
+    const deck = take.decks.find((d) => d.uniqueId === uniqueId);
+    if (!deck) return null;
+    deck.anomaly = deck.anomaly || `deck removed mid-take: ${reason}`;
+    const inFlight = take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING;
+    if (inFlight && take.status !== TAKE_STATUS.DEGRADED) {
+      take.status = TAKE_STATUS.DEGRADED;
+      await this.eventStore.append(this.eventId, 'take-degraded', {
+        takeName, reason: 'deck removed', uniqueId,
+      });
+      this.emit('take', { ...take });
+    }
+    return take;
+  }
+}

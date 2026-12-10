@@ -1,0 +1,148 @@
+// T1.2: the fake deck server answers device info / transport info over the
+// Ethernet line protocol, record/stop/clips over REST, and pushes deck-state
+// over its WebSocket.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import { startFakeFleet, fakeUniqueId, formatFrames } from '../tools/fake-deck-server.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeout = 8000, interval = 100 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > timeout) throw new Error('waitFor timed out');
+    await sleep(interval);
+  }
+}
+
+/** Raw Ethernet client: wait for preamble, then query commands one at a time. */
+async function ethConnect(host, port) {
+  const s = net.connect({ host, port });
+  s.setNoDelay(true);
+  let buf = '';
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('preamble timeout')), 5000);
+    const onData = (d) => {
+      buf += d.toString();
+      if (buf.includes('connection info')) {
+        clearTimeout(timer);
+        s.off('data', onData);
+        resolve();
+      }
+    };
+    s.on('data', onData);
+    s.once('error', (e) => { clearTimeout(timer); reject(e); });
+  });
+  const send = (cmd, waitMs = 300) => new Promise((resolve) => {
+    let out = '';
+    const onData = (d) => { out += d.toString(); };
+    s.on('data', onData);
+    s.write(`${cmd}\n`);
+    setTimeout(() => { s.off('data', onData); resolve(out); }, waitMs);
+  });
+  return { send, close: () => s.destroy() };
+}
+
+function tcToFrames(tc, fps = 60) {
+  const p = String(tc).split(':').map(Number);
+  return (p[0] * 3600 + p[1] * 60 + p[2]) * fps + p[3];
+}
+
+test('fake fleet: REST record/stop/clips round-trip and advancing timecode', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const base = `http://127.0.0.1:${deck.restPort}/control/api/v1`;
+
+  // Timecode advances at 60 fps (lockstep clock).
+  const tc1 = await (await fetch(`${base}/transports/0/timecode`)).json();
+  await sleep(200);
+  const tc2 = await (await fetch(`${base}/transports/0/timecode`)).json();
+  assert.match(tc1.display, /^\d{2}:\d{2}:\d{2}:\d{2}$/);
+  assert.ok(tcToFrames(tc2.display) > tcToFrames(tc1.display), 'timecode must advance');
+
+  // Record → rolling → stop → clip readback.
+  let res = await fetch(`${base}/transports/0/record`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recording: true, clipName: 'unittest' }),
+  });
+  assert.equal(res.status, 204);
+  let rec = await (await fetch(`${base}/transports/0/record`)).json();
+  assert.equal(rec.recording, true);
+  assert.equal(rec.clipName, 'unittest');
+
+  res = await fetch(`${base}/transports/0/stop`, { method: 'POST' });
+  assert.equal(res.status, 204);
+  rec = await (await fetch(`${base}/transports/0/record`)).json();
+  assert.equal(rec.recording, false);
+
+  const clips = await (await fetch(`${base}/clips`)).json();
+  assert.equal(clips.clips.length, 1);
+  assert.equal(clips.clips[0].filePath, 'unittest.mp4');
+  assert.match(clips.clips[0].startTimecode, /^\d{2}:\d{2}:\d{2}:\d{2}$/);
+  assert.ok(clips.clips[0].frameCount >= 1);
+});
+
+test('fake fleet: ethernet line protocol answers device/transport info + watchdog', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+
+  const eth = await ethConnect('127.0.0.1', deck.ethPort);
+  t.after(() => eth.close());
+
+  const devInfo = await eth.send('device info');
+  assert.match(devInfo, /unique id: /);
+  assert.ok(devInfo.includes(deck.uniqueId));
+  assert.ok(devInfo.includes('model:'));
+
+  const transInfo = await eth.send('transport info');
+  assert.match(transInfo, /timecode: \d{2}:\d{2}:\d{2}:\d{2}/);
+  assert.match(transInfo, /timeline: \d+/);
+
+  await eth.send('watchdog: period: 0');
+  assert.ok(deck.receivedCommands.includes('watchdog: period: 0'));
+
+  const gotoRes = await eth.send('goto: timeline: 12345');
+  assert.match(gotoRes, /goto: timeline: 12345/);
+  const after = await eth.send('transport info');
+  assert.match(after, /timeline: 12\d{3}/);
+});
+
+test('fake fleet: websocket pushes deck-state on connect and on record change', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const base = `http://127.0.0.1:${deck.restPort}/control/api/v1`;
+
+  const ws = new WebSocket(`ws://127.0.0.1:${deck.restPort}/websocket`);
+  t.after(() => { if (ws.readyState < WebSocket.CLOSING) ws.close(); });
+  const messages = [];
+  ws.addEventListener('message', (ev) => messages.push(JSON.parse(ev.data)));
+  await waitFor(() => ws.readyState === WebSocket.OPEN);
+  await waitFor(() => messages.some((m) => m.type === 'deck-state'));
+  assert.equal(messages[0].deck.uniqueId, deck.uniqueId);
+
+  await fetch(`${base}/transports/0/record`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recording: true, clipName: 'wstest' }),
+  });
+  await waitFor(() => messages.some((m) => m.type === 'deck-state' && m.deck.recording === true));
+  await fetch(`${base}/transports/0/stop`, { method: 'POST' });
+  await waitFor(() => messages.filter((m) => m.type === 'deck-state').at(-1).deck.recording === false);
+  ws.close();
+});
+
+test('fakeUniqueId is MAC-format and stable; formatFrames round-trips', () => {
+  const id = fakeUniqueId(3);
+  assert.match(id, /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/);
+  assert.equal(fakeUniqueId(3), id);
+  assert.equal(formatFrames(0), '00:00:00:00');
+  assert.equal(formatFrames(60), '00:00:01:00');
+  assert.equal(formatFrames(3600), '00:01:00:00');
+});

@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperDeck Fleet Controller</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>HyperDeck Fleet Controller <span id="mode-badge" class="badge">—</span> <span id="ws-status" class="badge ws-off">WS offline</span></h1>
+  <p><b>Top zone</b> (fixed 300 px): Fleet Control (left) + Clip Selector (right, TC-master tag tree). <b>Bottom zone</b>: one deck card per HyperDeck, mimicking the front panel. Live surface — every control drives the daemon; nothing here is mock data.</p>
+</header>
+
+<div class="legend">
+  <span><span class="dot" style="background:var(--green)"></span> Status OK</span>
+  <span><span class="dot" style="background:var(--yellow)"></span> Attention needed</span>
+  <span><span class="dot" style="background:var(--red)"></span> Connection / unit error</span>
+  <span style="margin-left:12px">SD bar: green &lt;90% · yellow ≥90% · red &gt;95% <b>(GATED — no fw 9.0.2 telemetry source)</b></span>
+  <span>TC role: <b style="color:#7dffb0">master</b> · <b style="color:#8ecbff">ext</b> · <b style="color:#ffc98e">int</b></span>
+</div>
+
+<div class="topzone">
+  <!-- ===== FLEET CONTROL ===== -->
+  <div class="fleet-control">
+    <div class="fc-grid">
+      <!-- Row 1: PLAY / STOP — Play on top, mirroring the deck cards' order;
+           the LCD (col 3) spans rows 1–2 -->
+      <div class="fcbtn" id="btnPlay" data-act="play">▶ PLAY<span class="sub">play all</span></div>
+      <div class="fcbtn" id="btnStop" data-act="stop">■ STOP<span class="sub">stop all</span></div>
+      <div class="fc-lcd">
+        <div class="fc-row1">
+          <span class="fc-event" id="fcEvent">EVENT: —</span>
+          <span class="fc-match" id="fcMatch">MATCH —</span>
+        </div>
+        <div class="fc-row2">
+          <span class="fc-status stop" id="fcStatus">■ STOP</span>
+          <span class="fc-tc" id="fcTc">--:--:--:--</span>
+        </div>
+        <div class="fc-row3">
+          <span id="fcElapsed">elapsed 00:00</span>
+          <span id="fcDecks">0/0 decks</span>
+        </div>
+        <div class="fc-row4">
+          <span class="fc-autostop-group">
+            <span class="fc-autostop" id="fcAutoStopLabel">AUTO STOP · off</span>
+            <span class="fc-countdown" id="fcCountdown"></span>
+          </span>
+          <span class="fc-fms" id="fcFms">FMS OFF</span>
+        </div>
+      </div>
+      <!-- Row 2: REC / FMS — REC on row 2 like the deck cards; FMS moved up
+           (field round 8: Kevin's AUTO STOP ↔ FMS swap) -->
+      <div class="fcbtn" id="btnRec" data-act="rec">● REC<span class="sub">record all</span></div>
+      <div class="fcbtn" id="btnFms" data-act="fms">FMS<span class="sub" id="fmsSub">off</span></div>
+      <!-- Row 3: +10s / AUTO STOP — shuttle (col 3) -->
+      <div class="fcbtn disabled" id="btnAdd10" data-act="add10">+10s<span class="sub">extend</span></div>
+      <div class="fcbtn" id="btnAutoStop" data-act="autostop">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
+      <div class="fc-cell disabled" id="cellShuttle" title="Fleet shuttle — scrub commits on release (frame-exact goto)">
+        <div class="ctl-label"><span>Shuttle · fleet</span><span class="val" data-shuttle-val>0%</span></div>
+        <div class="track" data-act="shuttle"><div class="fillbar" style="width:0%"></div><div class="handle" style="left:0%"></div></div>
+      </div>
+      <!-- Row 4: MENU / SET — jog (col 3) -->
+      <div class="fcbtn" data-act="menu">MENU<span class="sub">event / FMS</span></div>
+      <div class="fcbtn" data-act="set">SET<span class="sub">match / prefix</span></div>
+      <div class="fc-cell disabled" id="cellJog" title="Fleet jog — scroll or drag, commits on release">
+        <div class="ctl-label"><span>Jog · fleet <span style="opacity:.6">(scroll)</span></span><span class="val" data-jog-val>+0 fr</span></div>
+        <div class="jog-hints"><span>&lt;&lt;&lt;</span><span>&gt;&gt;&gt;</span></div>
+        <div class="track jog-track" data-act="jog"><div class="handle" style="left:50%"></div></div>
+      </div>
+    </div>
+
+    <div class="fc-right">
+      <div class="status-light err" id="fcHealth">✕</div>
+      <div class="fc-health-text" id="fcHealthText">0/0 — no decks</div>
+      <div class="fc-speed-label">SPEED · FLEET</div>
+      <div class="fc-speeds" id="fcSpeeds">
+        <div class="spd" data-speed="¼x" data-pct="25">¼x</div>
+        <div class="spd" data-speed="½x" data-pct="50">½x</div>
+        <div class="spd active" data-speed="1x" data-pct="100">1x</div>
+        <div class="spd" data-speed="2x" data-pct="200">2x</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== CLIP SELECTOR ===== -->
+  <div class="clip-selector">
+    <div class="cs-tags" id="csTags"></div>
+    <div class="cs-ready" id="csReady"></div>
+    <div class="cs-list" id="csList"></div>
+    <div id="undo-bar" class="hidden"></div>
+    <div id="export-row">
+      <button type="button" data-export="json" title="Export tags + takes as JSON">JSON</button>
+      <button type="button" data-export="csv" title="Export tags + takes as CSV">CSV</button>
+      <button type="button" data-export="m3u8" title="Export review playlist (M3U8)">Playlist</button>
+    </div>
+  </div>
+</div>
+<div class="zone-head">DECKS — ONE CARD PER HYPERDECK (BOTTOM ZONE)</div>
+
+<div class="fleet" id="fleet"></div>
+
+<div class="note">
+  Live surface. <b>Fleet Control:</b> AUTO STOP gates +10s; SET configures match/prefix; clicking a clip-selector tag loads it ready-to-play (PLAY stays on Fleet Control); tag labels edit in place (double-click, ≤16 chars); presets (≤8 chars) capture the current TC. <b>Deck cards:</b> transport is status-only on fleet decks (D-13) — solo a deck to drive it; speed presets are solo-only; shuttle/jog grey out during playback (solo decks stay live, R-15). <b>Gated on fw 9.0.2 (bench 2026-12-09):</b> SD fill telemetry and the identify pin have no verified readback/command source — they render gated, never faked. Shuttle/jog commit on release via the frame-exact goto/jog primitives.
+</div>
+
+<!-- ===== FLEET SETTINGS (MENU) MODAL ===== -->
+<div class="modal-back" id="menuBack">
+  <div class="modal">
+    <h2>Fleet Settings</h2>
+    <div class="subtitle">Event, recording and FMS configuration (saved to the controller profile)</div>
+    <fieldset>
+      <legend>EVENT &amp; RECORDING</legend>
+      <label>Event name</label>
+      <input id="fEvent" value="">
+      <div class="row">
+        <div>
+          <label>Auto-stop duration (default)</label>
+          <input id="fDuration" value="">
+          <div class="hint">MM:SS — blank = record until manual stop</div>
+        </div>
+        <div>
+          <label>Match number</label>
+          <input id="fMatch" value="1">
+          <div class="hint">auto-increments; FMS sets it when armed</div>
+        </div>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>FMS CONNECTION</legend>
+      <div class="row">
+        <div><label>FMS API host</label><input id="fFmsHost" value=""></div>
+        <div><label>API key</label><input id="fFmsKey" type="password" value="" placeholder="(unchanged)"></div>
+      </div>
+      <label style="margin-top:8px">On connection failure</label>
+      <select id="fFailover">
+        <option value="manual">Revert to manual control (default)</option>
+        <option value="retry">Retry automatically</option>
+        <option value="alarm">Alarm + hold last state</option>
+      </select>
+      <label style="margin-top:8px">FMS post-roll (seconds)</label>
+      <input id="fPostRoll" value="0" style="width:110px">
+      <div class="hint">When FMS signals stop, recording continues for this long before stopping — it re-arms the auto-stop countdown rather than halting instantly.</div>
+      <div class="hint">When FMS is enabled it controls recording start <b>and</b> stop; auto-stop duration above is the manual/fallback default. The key is stored locally (gitignored settings file) and never echoed. v1 failover implements <b>manual</b> only.</div>
+    </fieldset>
+    <div class="actions">
+      <button type="button" id="menuCancel">Cancel</button>
+      <button type="button" class="primary" id="menuSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== SET (MATCH / PREFIX) MODAL ===== -->
+<div class="modal-back" id="setBack">
+  <div class="modal">
+    <h2>Match &amp; Filename</h2>
+    <div class="subtitle">Normally the match number auto-increments; FMS sets it when armed. Use this to override.</div>
+    <fieldset>
+      <legend>FILENAME PREFIX</legend>
+      <label>Round / prefix</label>
+      <input id="setPrefix" list="prefixList" value="Qualification">
+      <datalist id="prefixList">
+        <option>Qualification</option>
+        <option>Elimination</option>
+        <option>Semi final</option>
+        <option>Final</option>
+      </datalist>
+      <div class="hint">Pick a known round or type a new string — wording varies by event.</div>
+      <div class="row" style="margin-top:8px">
+        <div>
+          <label>Match number</label>
+          <input id="setMatch" type="number" value="1" min="1">
+        </div>
+      </div>
+      <div class="preview" id="setPreview">Clip files: Qualification_1_…</div>
+    </fieldset>
+    <div class="actions">
+      <button type="button" id="setCancel">Cancel</button>
+      <button type="button" class="primary" id="setSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== DECK DEVICE CONFIG MODAL ===== -->
+<div class="modal-back" id="modalBack">
+  <div class="modal">
+    <h2 id="modalTitle">Device Configuration</h2>
+    <label>Deck name</label>
+    <input id="mName" value="">
+    <div class="row">
+      <div><label>IP address</label><input id="mIp" value=""></div>
+      <div><label>Unique id</label><input id="mUid" value="" readonly></div>
+    </div>
+    <div class="row">
+      <div><label>Timecode input</label>
+        <select id="mTcInput" disabled><option>—</option></select>
+        <div class="hint">Read-only in v1: TC input is deck hardware state (verified <code>configuration</code> readback); no verified write primitive exists.</div>
+      </div>
+      <div><label>Record prefix</label><input id="mPrefix" value="" disabled>
+        <div class="hint">Not in the D-9 naming grammar (take names are {event}_{round}_{match}_{take}).</div>
+      </div>
+    </div>
+    <div class="hint" id="mRestartHint" style="margin-top:8px">Roster changes (name/IP) need a daemon restart to take effect.</div>
+    <div class="actions">
+      <button type="button" id="deckCancel">Cancel</button>
+      <button type="button" class="primary" id="deckSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== HEALTH DETAIL MODAL (click a status box for the why) ===== -->
+<div class="modal-back" id="healthBack">
+  <div class="modal">
+    <h2 id="healthTitle">Fleet health</h2>
+    <div class="subtitle" id="healthSubtitle"></div>
+    <div id="healthBody"></div>
+    <div class="actions">
+      <button type="button" id="healthClose">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" aria-live="polite"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

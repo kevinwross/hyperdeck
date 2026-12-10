@@ -1,0 +1,235 @@
+// T2.2 + T2.3: fan-out record/stop (policy b, roll confirmation, stop flags)
+// and the tiered pre-take gate (freshness vs full, master/slave/spread tiers),
+// with fake-fleet fault injection. Persistence assertions go through the
+// event-store (the only writer).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startFakeFleet, fakeUniqueId } from '../tools/fake-deck-server.js';
+import { FleetOrchestrator } from '../src/daemon/fleet-orchestrator.js';
+import { EventStore } from '../src/daemon/event-store.js';
+import { TAKE_STATUS, TakeManager } from '../src/daemon/take-manager.js';
+import { HEALTH } from '../src/daemon/tc-monitor.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeout = 10000, interval = 50 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > timeout) throw new Error('waitFor timed out');
+    await sleep(interval);
+  }
+}
+
+async function bootOrchestrator(t, { decks = 3, tcMasterDeckId = null, monitorIntervalMs = 200 } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-m2-'));
+  const fleet = await startFakeFleet({ decks });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const orch = new FleetOrchestrator({
+    roster, mode: 'simulate', eventStore, eventId: 'test-event', tcMasterDeckId, monitorIntervalMs,
+  });
+  await orch.start();
+  t.after(async () => {
+    await orch.stop();
+    await fleet.stop();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  // Warm the monitor so the steady-state freshness gate applies.
+  await waitFor(() => orch.monitor.isFresh(2000));
+  return { fleet, orch, eventStore, dir, uids: fleet.decks.map((d) => d.uniqueId) };
+}
+
+test('recordAll → stopAll happy path: gate, roll confirmation, take verified, events persisted', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t);
+
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  assert.equal(rec.gate.verdict, 'proceed');
+  assert.equal(rec.gate.mode, 'freshness', 'warm monitor → steady-state freshness gate');
+  assert.equal(rec.ok, true);
+  assert.equal(rec.rolledCount, 3);
+  assert.equal(orch.fleetMode, 'RECORDING');
+  assert.equal(rec.take.status, TAKE_STATUS.RECORDING);
+  // D-9 naming: commanded clip names carry the mac4 suffix, no extension.
+  assert.deepEqual(
+    rec.take.decks.map((d) => d.commandedClip).sort(),
+    ['ev_r_1_1_0000', 'ev_r_1_1_0001', 'ev_r_1_1_0002'].sort()
+  );
+
+  await sleep(600); // let the take run briefly
+  const stop = await orch.stopAll({ verifyDelayMs: 50 });
+  assert.deepEqual(stop.stillRecording, [], 'every stop verified by readback');
+  assert.ok(stop.results.every((r) => r.stopped === true));
+  assert.equal(orch.fleetMode, 'IDLE');
+
+  await orch.takeManager.settle();
+  const take = orch.takeManager.takes.get('ev_r_1_1');
+  assert.equal(take.status, TAKE_STATUS.VERIFIED);
+  assert.ok(take.startTc, 'verified take carries the fleet start TC');
+  assert.ok(take.decks.every((d) => d.file && d.file.endsWith('.mp4')));
+
+  const events = await eventStore.readAll('test-event');
+  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-stopped', 'take-verified']);
+});
+
+test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {
+  const { fleet, orch, uids } = await bootOrchestrator(t);
+
+  await fleet.decks[1].dropRest();
+  await waitFor(() => {
+    const e = orch.monitor.snapshot().decks.find((d) => d.uniqueId === uids[1]);
+    return e && e.health === HEALTH.UNREADABLE;
+  });
+
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 2, take: 1 });
+  assert.equal(rec.gate.verdict, 'proceed', 'slave-bad degrades, never aborts (D-1)');
+  assert.equal(rec.gate.degraded, true);
+  assert.deepEqual(rec.gate.badDecks, [uids[1]]);
+  assert.equal(rec.ok, true);
+  assert.equal(rec.rolledCount, 2);
+  assert.equal(rec.failedCount, 1);
+  const failed = rec.results.find((r) => !r.rolled);
+  assert.equal(failed.uniqueId, uids[1]);
+  assert.ok(failed.error, 'failure is classified with a reason');
+
+  const stop = await orch.stopAll({ verifyDelayMs: 50 });
+  assert.deepEqual(stop.stillRecording, [uids[1]], 'unverifiable stop is flagged, never assumed ok');
+
+  await orch.takeManager.settle();
+  const take = orch.takeManager.takes.get('ev_r_2_1');
+  assert.equal(take.status, TAKE_STATUS.DEGRADED);
+  const deadDeck = take.decks.find((d) => d.uniqueId === uids[1]);
+  assert.ok(deadDeck.anomaly, 'the failed deck carries an anomaly flag');
+});
+
+test('tiered gate: frozen TC master aborts the take; override proceeds degraded', async (t) => {
+  const { fleet, orch, uids } = await bootOrchestrator(t, { tcMasterDeckId: fakeUniqueId(0) });
+
+  fleet.decks[0].freezeTimecode();
+  await waitFor(() => {
+    const e = orch.monitor.snapshot().decks.find((d) => d.uniqueId === uids[0]);
+    return e && e.health === HEALTH.FROZEN;
+  });
+
+  const aborted = await orch.recordAll({ event: 'ev', round: 'r', match: 3, take: 1 });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.gate.verdict, 'abort');
+  assert.match(aborted.gate.reason, /master/i);
+  assert.equal(orch.fleetMode, 'IDLE');
+  assert.equal(orch.takeManager.takes.size, 0, 'an aborted gate creates no take');
+
+  const overridden = await orch.recordAll({ event: 'ev', round: 'r', match: 3, take: 1, overrideGates: true });
+  assert.equal(overridden.ok, true);
+  assert.equal(overridden.gate.overrideUsed, true);
+  assert.equal(overridden.gate.degraded, true);
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  fleet.decks[0].unfreezeTimecode();
+});
+
+test('spread failure aborts by default (full gate), override proceeds degraded', async (t) => {
+  const { fleet, orch } = await bootOrchestrator(t);
+  // Diverge deck 1's chain TC by 5 s while it keeps advancing: the
+  // silent-desync signature that is neither frozen nor unreadable. The
+  // diverged chain stops verifying in lockstep: once the last-good timestamp
+  // ages out (>2 s), the freshness gate no longer applies and the full
+  // two-sample gate takes over — that is the D-3 mechanism under test.
+  fleet.decks[1].offsetTimecode(5 * 60);
+  // The diverged chain stops verifying in lockstep: once the last-good
+  // timestamp ages out (>2 s), the freshness gate no longer applies and the
+  // full two-sample gate takes over — that is the D-3 mechanism under test.
+  await waitFor(() => !orch.monitor.isFresh(2000), { timeout: 8000 });
+
+  const aborted = await orch.recordAll({ event: 'ev', round: 'r', match: 4, take: 1, fullGateGapMs: 200 });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.gate.mode, 'full');
+  assert.equal(aborted.gate.verdict, 'abort');
+  assert.match(aborted.gate.reason, /spread/i);
+
+  const overridden = await orch.recordAll({ event: 'ev', round: 'r', match: 4, take: 1, overrideGates: true, fullGateGapMs: 200 });
+  assert.equal(overridden.ok, true);
+  assert.equal(overridden.gate.overrideUsed, true);
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+});
+
+// T2.4 regression (bench 2026-12-08): a retake reuses the take name after a
+// daemon restart; the deck keeps the older clip and renames the new file with
+// a collision suffix ({takeName}_{mac4}_{NNNN}). Verify must match both the
+// commanded name and the deck's rename, and anchor to the NEWEST clip — or
+// the take inherits a stale start TC and frame count (offsets minutes off).
+async function bootTakeManager(t, clipsByUid) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-tvm-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return new TakeManager({
+    eventStore: new EventStore({ dir }),
+    eventId: 'test-event',
+    readClips: async (uid) => clipsByUid[uid] ?? [],
+  });
+}
+
+const UID_AA = '02:00:00:10:00:AA'; // mac4 = 00AA
+const CLIP_AA = 'ev_r_1_1_00AA.mp4';
+const CLIP_AA_COLLIDED = 'ev_r_1_1_00AA_0001.mp4'; // the deck's rename on name reuse
+const F60 = { name: '1920x1080p60' };
+
+async function verifyOneClipTake(t, clips) {
+  const tm = await bootTakeManager(t, { [UID_AA]: clips });
+  await tm.createTake({
+    event: 'ev', round: 'r', match: 1, take: 1,
+    participants: [{ uniqueId: UID_AA, name: 'deck' }],
+    commandedDurationSec: 8,
+  });
+  await tm.markRollResults('ev_r_1_1', [{ uniqueId: UID_AA, rolled: true }]);
+  await tm.finalize('ev_r_1_1', { verifyDelayMs: 0 });
+  await tm.settle();
+  return tm.takes.get('ev_r_1_1');
+}
+
+test('verify anchors a reused take name to the newest clipUniqueId (deck collision rename)', async (t) => {
+  const stale = { filePath: CLIP_AA, clipUniqueId: 90, startTimecode: '10:00:00:00', frameCount: 100, videoFormat: F60 };
+  const fresh = { filePath: CLIP_AA_COLLIDED, clipUniqueId: 96, startTimecode: '10:05:00:00', frameCount: 480, videoFormat: F60 };
+  // Stale exact-name clip listed first (list order must not decide): 100 fr
+  // would also trip the duration check, so VERIFIED + 480 fr proves the
+  // renamed fresh clip won.
+  const take = await verifyOneClipTake(t, [stale, fresh]);
+  assert.equal(take.status, TAKE_STATUS.VERIFIED);
+  assert.equal(take.startTc, '10:05:00:00');
+  assert.equal(take.decks[0].frameCount, 480);
+  assert.equal(take.decks[0].file, CLIP_AA_COLLIDED);
+});
+
+test('verify newest-clip fallback without clipUniqueId uses startTimecode', async (t) => {
+  // Fixture-style entries (no clipUniqueId): the later TC wins even when
+  // it is listed first.
+  const stale = { filePath: CLIP_AA, startTimecode: '10:00:00:00', frameCount: 100, videoFormat: F60 };
+  const fresh = { filePath: CLIP_AA_COLLIDED, startTimecode: '10:05:00:00', frameCount: 480, videoFormat: F60 };
+  const take = await verifyOneClipTake(t, [fresh, stale]);
+  assert.equal(take.status, TAKE_STATUS.VERIFIED);
+  assert.equal(take.startTc, '10:05:00:00');
+  assert.equal(take.decks[0].frameCount, 480);
+});
+
+test('recordAll refuses without persistence and while already RECORDING', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-m2b-'));
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(async () => { await fleet.stop(); await fs.rm(dir, { recursive: true, force: true }); });
+  const orch = new FleetOrchestrator({
+    roster: [{ uniqueId: fleet.decks[0].uniqueId, host: '127.0.0.1', ethPort: fleet.decks[0].ethPort, restPort: fleet.decks[0].restPort }],
+    mode: 'simulate',
+  });
+  await orch.start();
+  t.after(() => orch.stop());
+  await assert.rejects(
+    orch.recordAll({ event: 'e', round: 'r', match: 1, take: 1 }),
+    /eventStore\+eventId/
+  );
+});

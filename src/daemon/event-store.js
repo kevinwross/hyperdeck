@@ -1,0 +1,107 @@
+// event-store — durable append-only persistence (D-7: per-event JSONL, pure
+// JS, zero native deps; backup = copy the file). The ONLY writer of
+// persistence (architecture boundary): other modules call append(), never
+// touch files.
+//
+// Layout: <dir>/<eventId>.jsonl — one JSON record per line:
+//   { seq, ts, type, payload }
+// seq is 1-based per event file, assigned under an in-process per-file lock
+// (single-writer daemon, D-20: one process owns appends).
+//
+// Reads fail loudly on a corrupt line (line number + content excerpt) —
+// a silently skipped record is a silently lost take/tag (R-43).
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export class EventStore {
+  /** @param {{dir: string}} opts directory holding one .jsonl file per event */
+  constructor({ dir }) {
+    if (!dir) throw new Error('EventStore requires { dir }');
+    this.dir = dir;
+    this._locks = new Map(); // eventId → promise chain serializing appends
+  }
+
+  _fileFor(eventId) {
+    if (!ID_RE.test(eventId)) {
+      throw new Error(`invalid event id "${eventId}" (allowed: letters, digits, . _ -; must start alphanumeric)`);
+    }
+    return path.join(this.dir, `${eventId}.jsonl`);
+  }
+
+  /**
+   * Append one record. Returns the stored record ({seq, ts, type, payload}).
+   * @param {string} eventId event scope (e.g. '2026-12-08-wednesday-qualif')
+   * @param {string} type record type (e.g. 'take-created', 'tag-added', 'settings-changed')
+   * @param {object} payload free-form JSON-serializable record data
+   */
+  async append(eventId, type, payload) {
+    if (!type || typeof type !== 'string') throw new Error('append requires a non-empty type');
+    const file = this._fileFor(eventId);
+    const prev = this._locks.get(eventId) || Promise.resolve();
+    const run = prev.then(async () => {
+      await fs.mkdir(this.dir, { recursive: true });
+      let seq = 1;
+      try {
+        const text = await fs.readFile(file, 'utf8');
+        const lines = text.split('\n').filter((l) => l.trim().length > 0);
+        seq = lines.length + 1;
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
+      const record = { seq, ts: new Date().toISOString(), type, payload };
+      await fs.appendFile(file, JSON.stringify(record) + '\n', 'utf8');
+      return record;
+    });
+    this._locks.set(eventId, run.catch(() => {}));
+    return run;
+  }
+
+  /**
+   * Read all records of an event, oldest first. Missing event → [].
+   * A corrupt line throws with its line number (fail loud).
+   */
+  async readAll(eventId) {
+    const file = this._fileFor(eventId);
+    let text;
+    try {
+      text = await fs.readFile(file, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    }
+    const out = [];
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch (e) {
+        throw new Error(`corrupt record at ${file}:${i + 1}: ${e.message}`);
+      }
+      if (typeof rec.seq !== 'number' || !rec.type) {
+        throw new Error(`corrupt record at ${file}:${i + 1}: missing seq/type`);
+      }
+      out.push(rec);
+    }
+    return out;
+  }
+
+  /** List event ids present in the store (sorted). */
+  async listEvents() {
+    let entries;
+    try {
+      entries = await fs.readdir(this.dir);
+    } catch (e) {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    }
+    return entries
+      .filter((n) => n.endsWith('.jsonl'))
+      .map((n) => n.slice(0, -'.jsonl'.length))
+      .sort();
+  }
+}

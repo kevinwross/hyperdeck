@@ -1,0 +1,647 @@
+// deck-session — per-deck control channel. The ONLY module that opens deck
+// sockets / REST (architecture boundary; fleet-orchestrator reaches decks
+// through this). One instance per configured deck, keyed by `unique id`.
+//
+// Bench-proven disciplines reused from probes/ (empirical-findings §4/§10):
+//   Ethernet: one persistent socket per deck; wait for the "connection info"
+//     preamble before any command; send `watchdog: period: 0` on every connect;
+//     commands serialize over the socket (line-oriented); after any reconnect,
+//     re-read state (resync) before trusting it.
+//   REST: fresh connection per request (Connection: close), explicit
+//     Content-Length, 8 s timeout, 3 retries on timeout/ECONNRESET/EPIPE with
+//     500 ms·n backoff (deck servers are single-threaded; never storm one).
+//   Verify after every write: record/stop poll the readback state, never
+//     trust the ack (record ack ≠ rolling, 0.1–5.1 s).
+import net from 'node:net';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { fpsFromFormatName } from '../shared/tc.js';
+
+const ETH_CONNECT_TIMEOUT_MS = 6000;
+const ETH_CMD_TIMEOUT_MS = 3000;
+const ETH_CMD_QUIET_MS = 150;
+const REST_TIMEOUT_MS = 8000;
+const REST_RETRIES = 3;
+const REST_BASE = '/control/api/v1';
+const VERIFY_TIMEOUT_MS = 8000;
+const VERIFY_POLL_MS = 250;
+const RECONNECT_MAX_DELAY_MS = 5000;
+
+/** Parse `key: value` lines (Ethernet response blocks) into an object. */
+export function parseFields(text) {
+  const out = {};
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^([A-Za-z][A-Za-z0-9 _-]*):\s*(.*)$/.exec(line);
+    if (m) out[m[1].trim()] = m[2].trim();
+  }
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export class DeckSession extends EventEmitter {
+  /**
+   * @param {{uniqueId: string, name?: string, host: string, ethPort: number, restPort: number}} rosterEntry
+   */
+  constructor(rosterEntry) {
+    super();
+    if (!rosterEntry || !rosterEntry.host || !rosterEntry.ethPort || !rosterEntry.restPort) {
+      throw new Error('deck-session requires { uniqueId, host, ethPort, restPort }');
+    }
+    this.uniqueId = rosterEntry.uniqueId || null; // confirmed from `device info` on resync
+    this.name = rosterEntry.name || rosterEntry.uniqueId || 'deck';
+    this.host = rosterEntry.host;
+    this.ethPort = rosterEntry.ethPort;
+    this.restPort = rosterEntry.restPort;
+    this.state = {
+      uniqueId: this.uniqueId,
+      name: this.name,
+      host: this.host,
+      connected: false,
+      status: 'OFFLINE', // OFFLINE | CONNECTING | IDLE | RECORDING (eth status field)
+      recording: false,
+      timecode: null,
+      timeline: null,
+      tcInput: null, // `timecode input` from `configuration` (M5.5 deck cards)
+      fileFormat: null, // `file format` from `configuration` (M5.5 deck LCD row)
+      referenceLocked: null, // `reference locked` from transport info (health detail)
+      deviceInfo: {},
+    };
+    this._socket = null;
+    this._buf = Buffer.alloc(0);
+    this._lastByteMs = 0;
+    this._closing = false;
+    this._sendChain = Promise.resolve();
+    this._reconnectTimer = null;
+    this._reconnectAttempt = 0;
+  }
+
+  snapshot() {
+    return { ...this.state, deviceInfo: { ...this.state.deviceInfo } };
+  }
+
+  _emitState() {
+    this.emit('state', this.snapshot());
+  }
+
+  /**
+   * Ethernet `configuration` → deck configuration fields (`timecode input:
+   * internal|external`, `timecode output`, `file format`, …). Verified on the
+   * bench 2026-12-09 (read-only probe): this is the TC-input-role source for
+   * the deck cards' master/slave labels.
+   */
+  async getConfiguration() {
+    return this._checkedFields(await this.send('configuration', { quietMs: 200 }));
+  }
+
+  /**
+   * Cache a freshly sampled display TC (the TC monitor's REST read, at its
+   * cadence) and push state, so UI TC readouts stay live between deck
+   * events. Equality-guarded: a frozen readout (positioned deck) emits once.
+   * `display` semantics: chain TC in preview/idle, position-relative when
+   * positioned/stopped (findings §14) — the same plane the monitor trusts.
+   */
+  applyTimecodeSample(tc) {
+    if (typeof tc !== 'string' || !tc) return;
+    if (this.state.timecode === tc) return;
+    this.state.timecode = tc;
+    this._emitState();
+  }
+
+  /**
+   * Connect the Ethernet channel and resync state. Resolves when the deck is
+   * ready; on first failure it rejects AND leaves a background reconnect loop
+   * running (callers may ignore the rejection — the session keeps retrying).
+   */
+  async connect() {
+    this._closing = false;
+    try {
+      await this._connectEth();
+      this._reconnectAttempt = 0;
+      await this.resync();
+      this.state.connected = true;
+      this.state.status = 'IDLE';
+      this._emitState();
+      this.emit('ready');
+    } catch (e) {
+      this._scheduleReconnect();
+      throw e;
+    }
+  }
+
+  _connectEth() {
+    return new Promise((resolve, reject) => {
+      const socket = net.connect({ host: this.host, port: this.ethPort });
+      socket.setNoDelay(true);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          socket.destroy();
+          reject(new Error(`connect/preamble timeout (${this.host}:${this.ethPort})`));
+        }
+      }, ETH_CONNECT_TIMEOUT_MS);
+
+      const onData = (d) => {
+        this._buf = Buffer.concat([this._buf, d]);
+        this._lastByteMs = Date.now();
+        if (!settled && this._buf.toString('utf8', 0, Math.min(this._buf.length, 4096)).includes('connection info')) {
+          settled = true;
+          clearTimeout(timer);
+          this._socket = socket;
+          this._wireSocket(socket);
+          // Watchdog off on every connect, then resync happens in connect().
+          this.send('watchdog: period: 0')
+            .then(() => resolve())
+            .catch((err) => { settled = true; reject(err); });
+        }
+      };
+      socket.on('data', onData);
+      socket.once('error', (e) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(e);
+        }
+      });
+      socket.once('close', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`socket closed before preamble (${this.host}:${this.ethPort})`));
+        }
+      });
+    });
+  }
+
+  _wireSocket(socket) {
+    // The data listener is already attached by _connectEth (single appender
+    // to this._buf); here we only handle the down path.
+    const down = (why) => {
+      if (this._closing) return;
+      if (this._socket !== socket) return;
+      this._socket = null;
+      this.state.connected = false;
+      this.state.status = 'OFFLINE';
+      this._emitState();
+      this.emit('disconnected', why);
+      this._scheduleReconnect();
+    };
+    socket.once('error', (e) => down(e));
+    socket.once('close', () => down(new Error('socket closed')));
+  }
+
+  _scheduleReconnect() {
+    if (this._closing || this._reconnectTimer) return;
+    const delay = Math.min(500 * 2 ** this._reconnectAttempt, RECONNECT_MAX_DELAY_MS);
+    this._reconnectAttempt += 1;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this.state.status = 'CONNECTING';
+      this._emitState();
+      this._buf = Buffer.alloc(0);
+      this.connect().catch(() => { /* loop continues via _scheduleReconnect */ });
+    }, delay);
+    this._reconnectTimer.unref?.();
+  }
+
+  /**
+   * Send one Ethernet command on the persistent socket and collect the
+   * response block (quiet-period delimited, like probes/position-sweep-eth.js).
+   * Commands serialize over the socket (one in-flight per deck).
+   * @param {string} cmd
+   * @param {{quietMs?: number, timeoutMs?: number}} [opts]
+   * @returns {Promise<string>} raw response text
+   */
+  send(cmd, { quietMs = ETH_CMD_QUIET_MS, timeoutMs = ETH_CMD_TIMEOUT_MS } = {}) {
+    const run = async () => {
+      const socket = this._socket;
+      if (!socket || socket.destroyed) throw new Error('ethernet socket not connected');
+      const mark = this._buf.length;
+      socket.write(`${cmd}\n`);
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        await sleep(20);
+        if (this._buf.length > mark && Date.now() - this._lastByteMs >= quietMs) break;
+      }
+      const out = this._buf.subarray(mark).toString('utf8');
+      this._buf = Buffer.alloc(0);
+      return out;
+    };
+    // Chain even on failure so one bad command never wedges the socket.
+    const result = this._sendChain.then(run, run);
+    this._sendChain = result.catch(() => {});
+    return result;
+  }
+
+  /** Re-read all state after (re)connect. Never trust pre-reconnect state. */
+  async resync() {
+    if (!this._socket) throw new Error('resync requires a connected socket');
+    const devRaw = await this.send('device info');
+    const dev = parseFields(devRaw);
+    if (dev['unique id']) this.state.uniqueId = dev['unique id'];
+    if (dev.name) this.state.name = dev.name;
+    this.state.deviceInfo = dev;
+    const trans = await this.transportInfo(); // retry-hardened (field-less reads are a race, findings §10)
+    // `display timecode` is the chain TC in preview/idle. The bare `timecode`
+    // field goes stale/position-related on real decks (bench 2026-12-09:
+    // frozen at the last recording's TC while the chain ran hours ahead) —
+    // prefer display, fall back to timecode.
+    this.state.timecode = trans['display timecode'] ?? trans.timecode ?? null;
+    const timeline = parseInt(trans.timeline ?? '', 10);
+    this.state.timeline = Number.isNaN(timeline) ? null : timeline;
+    if (trans.status) this.state.status = trans.status.toUpperCase();
+    this.state.referenceLocked = trans['reference locked'] ?? null;
+    // TC-input role (M5.5 deck cards): `timecode input` from `configuration`
+    // (bench-verified 2026-12-09). A config-read failure is not fatal for
+    // state — the role simply shows as unknown.
+    try {
+      const cfg = await this.getConfiguration();
+      this.state.tcInput = cfg['timecode input'] ?? null;
+      this.state.fileFormat = cfg['file format'] ?? null;
+    } catch {
+      this.state.tcInput = null;
+      this.state.fileFormat = null;
+    }
+    // Verify recording state over REST too (Ethernet status may lag).
+    try {
+      const rec = await this.getRecord();
+      this.state.recording = !!rec.recording;
+    } catch {
+      // REST unreachable is not fatal for Ethernet resync; state stays as read.
+    }
+    this._emitState();
+    return this.snapshot();
+  }
+
+  // ---- REST client (fresh connection + Content-Length + retries) ----
+
+  _restOnce(method, path, body) {
+    return new Promise((resolve, reject) => {
+      const headers = { 'User-Agent': 'hyperdeck-daemon', Connection: 'close' };
+      let payload = null;
+      if (body !== undefined) {
+        payload = JSON.stringify(body);
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(payload);
+      }
+      const req = http.request(
+        { host: this.host, port: this.restPort, path: REST_BASE + path, method, timeout: REST_TIMEOUT_MS, headers },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => {
+            let json = null;
+            try { json = data ? JSON.parse(data) : null; } catch { /* empty body (204) */ }
+            resolve({ status: res.statusCode, json });
+          });
+        }
+      );
+      req.on('timeout', () => { req.destroy(); reject(new Error(`timeout ${method} ${path}`)); });
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  async rest(method, path, body) {
+    let lastErr;
+    for (let attempt = 0; attempt < REST_RETRIES; attempt++) {
+      try {
+        return await this._restOnce(method, path, body);
+      } catch (e) {
+        lastErr = e;
+        // Classify by error CODE, not message text: a reset connection surfaces
+        // as "socket hang up" with code ECONNRESET — matching only the message
+        // would throw through on the most common transient failure.
+        const retryable = /timeout|ECONNRESET|EPIPE/.test(`${e.code ?? ''} ${e.message ?? ''}`);
+        if (!retryable) throw e;
+        await sleep(500 * (attempt + 1));
+      }
+    }
+    throw lastErr;
+  }
+
+  async getRecord() {
+    const r = await this.rest('GET', '/transports/0/record');
+    if (r.status !== 200 || !r.json) throw new Error(`getRecord failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  async getTimecode() {
+    const r = await this.rest('GET', '/transports/0/timecode');
+    if (r.status !== 200 || !r.json) throw new Error(`getTimecode failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  /** SDI input format name (e.g. "1920x1080p60"); recording follows the INPUT rate (findings §11). */
+  async getInputVideoFormat() {
+    const r = await this.rest('GET', '/transports/0/inputVideoFormat');
+    if (r.status !== 200 || !r.json) throw new Error(`getInputVideoFormat failed: HTTP ${r.status}`);
+    return r.json.inputVideoFormat?.name ?? null;
+  }
+
+  /**
+   * Deck frame rate from the input format, cached (the format does not change
+   * under a running session; a format change means re-sync, which resets the
+   * cache). Throws when the rate cannot be determined — positioning math
+   * without a known rate is guesswork, and guesswork mis-lands footage.
+   */
+  async getFps() {
+    if (this._fps) return this._fps;
+    const name = await this.getInputVideoFormat();
+    const fps = fpsFromFormatName(name);
+    if (!fps) throw new Error(`cannot determine frame rate from input format "${name}"`);
+    this._fps = fps;
+    return fps;
+  }
+
+  // ---- M3: positioning & playback primitives ----
+  // Ethernet = control plane + frame-exact positioning (findings §1); REST =
+  // status/verification (keyframe-quantized positioning — coarse only).
+
+  /**
+   * Parsed Ethernet `transport info` fields (timeline, display timecode,
+   * status, speed…). The deck's single-threaded server can answer with a
+   * field-less block under timing pressure (findings §10: "a reader-side
+   * race, not firmware") — re-read up to 3 times before failing.
+   */
+  async transportInfo() {
+    let last = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fields = this._checkedFields(await this.send('transport info', { quietMs: 200 }));
+      // A real transport info always carries status/speed/timeline; an empty
+      // or field-less block is the race signature → retry.
+      if (Object.keys(fields).length > 0) return fields;
+      last = fields;
+      await sleep(200);
+    }
+    throw new Error('transport info returned no fields after 3 reads (deck busy?)');
+  }
+
+  /**
+   * Ethernet responses carry `error: ...` when a command is rejected.
+   * Treat that as a thrown failure — never return it as data (a swallowed
+   * rejection once cost a silent playTake failure in testing).
+   */
+  _checkedFields(text) {
+    const fields = parseFields(text);
+    if (fields.error) throw new Error(`deck rejected command: ${fields.error}`);
+    return fields;
+  }
+
+  /**
+   * Frame-exact seek (the only plane that lands off-keyframe). Commands
+   * `goto: timeline: n` (one parameter pair — p.15 rule) and verifies the
+   * landing by readback: the deck, not the arithmetic, is the source of
+   * truth (findings §2 rule 3). The single-threaded server can drop or lag
+   * a move under timing pressure (bench 2026-12-08: one goto never applied),
+   * so a mismatched landing re-commands the goto, up to 3 attempts.
+   * @param {number} timelineFrames
+   * @returns {Promise<{commanded: number, landed: number|null, landedTc: string|null, attempts: number, fields: object}>}
+   */
+  async gotoTimeline(timelineFrames) {
+    if (!Number.isFinite(timelineFrames)) throw new Error('gotoTimeline requires a finite frame number');
+    const commanded = Math.round(timelineFrames);
+    let fields = null;
+    let landed = null;
+    let attempts = 0;
+    for (attempts = 1; attempts <= 3; attempts++) {
+      this._checkedFields(await this.send(`goto: timeline: ${commanded}`));
+      await sleep(150); // let the move settle before reading (position-sweep discipline)
+      fields = await this.transportInfo();
+      const read = parseInt(fields.timeline ?? '', 10);
+      landed = Number.isNaN(read) ? null : read;
+      if (landed === commanded) break;
+    }
+    return {
+      commanded,
+      landed,
+      landedTc: fields['display timecode'] ?? null,
+      attempts,
+      fields,
+    };
+  }
+
+  /**
+   * Start playback. Parameters combine in one command (manual p.9:
+   * `play: clip id: 3 speed: 200 loop: true single clip: true`).
+   * @param {{speedPct?: number, singleClip?: boolean, loop?: boolean, timeline?: number}} [opts]
+   *   speedPct: -5000..5000 (% of normal; negative = reverse; 100 = normal).
+   */
+  async play({ speedPct, singleClip = false, loop = false, timeline } = {}) {
+    const params = [];
+    if (timeline !== undefined) params.push(`timeline: ${Math.round(timeline)}`);
+    if (speedPct !== undefined) {
+      if (!Number.isFinite(speedPct) || speedPct < -5000 || speedPct > 5000) {
+        throw new Error(`play speedPct out of range (-5000..5000): ${speedPct}`);
+      }
+      params.push(`speed: ${Math.round(speedPct)}`);
+    }
+    if (loop) params.push('loop: true');
+    if (singleClip) params.push('single clip: true');
+    const cmd = params.length > 0 ? `play: ${params.join(' ')}` : 'play';
+    return this._checkedFields(await this.send(cmd));
+  }
+
+  /** Ethernet stop (stops playback or recording). */
+  async ethStop() {
+    return this._checkedFields(await this.send('stop'));
+  }
+
+  /**
+   * Switch the deck to preview mode (`preview: enable: true`; manual §13:
+   * playback stops when entering preview). Bench 2026-12-08 (E-5 data): in
+   * preview the REST/Ethernet `display` TC is the live chain TC and advances;
+   * in a positioned/stopped output state it reads the position's content TC
+   * and is FROZEN — so the TC gate can only prove lockstep in preview.
+   * The playback position itself is preserved.
+   */
+  async previewEnable(on = true) {
+    return this._checkedFields(await this.send(`preview: enable: ${on ? 'true' : 'false'}`));
+  }
+
+  /** Set a bounded play range on the timeline (D-2: one take per PLAY). */
+  async playrangeSetTimeline(inFrames, outFrames) {
+    if (!Number.isFinite(inFrames) || !Number.isFinite(outFrames) || outFrames <= inFrames) {
+      throw new Error(`playrangeSetTimeline requires in < out (got ${inFrames}, ${outFrames})`);
+    }
+    return this._checkedFields(await this.send(`playrange set: timeline in: ${Math.round(inFrames)} timeline out: ${Math.round(outFrames)}`));
+  }
+
+  /** Set the play range to one clip by 1-based clip id. */
+  async playrangeSetClip(clipId) {
+    if (!Number.isInteger(clipId) || clipId < 1) throw new Error(`playrangeSetClip requires a positive clip id: ${clipId}`);
+    return this._checkedFields(await this.send(`playrange set: clip id: ${clipId}`));
+  }
+
+  /** Clear the play range (must run after every bounded play — D-2/R-47). */
+  async playrangeClear() {
+    return this._checkedFields(await this.send('playrange clear'));
+  }
+
+  /** Query the playrange (`playrange info:` response, code 219 observed live). */
+  async playrangeGet() {
+    return this._checkedFields(await this.send('playrange'));
+  }
+
+  /**
+   * Jog by absolute or relative timecode (`jog: timecode: {tc}` / `±{tc}`).
+   * Forward direction frame-exact (verified); reverse-jog frame-exactness is
+   * a pending bench check (plan §2 / R-17) — callers must read back.
+   */
+  async jogTimecode(tc) {
+    return this._checkedFields(await this.send(`jog: timecode: ${tc}`));
+  }
+
+  // ---- REST: playback status & coarse positioning ----
+
+  /** GET /transports/0/playback → {type, loop, singleClip, speed (1.0 = normal), position (frames)}. */
+  async getPlayback() {
+    const r = await this.rest('GET', '/transports/0/playback');
+    if (r.status !== 200 || !r.json) throw new Error(`getPlayback failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  /** PUT /transports/0/playback — frame-position seek / speed / flags (keyframe-quantized). */
+  async setPlayback(fields) {
+    const r = await this.rest('PUT', '/transports/0/playback', fields);
+    if (r.status !== 204 && r.status !== 200) throw new Error(`setPlayback failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  /** POST /transports/0/play — start playback. */
+  async startPlay() {
+    const r = await this.rest('POST', '/transports/0/play');
+    if (r.status !== 204 && r.status !== 200) throw new Error(`startPlay failed: HTTP ${r.status}`);
+  }
+
+  /** GET /transports/0/play — bare boolean: true when Output mode with non-zero speed. */
+  async isPlaying() {
+    const r = await this.rest('GET', '/transports/0/play');
+    if (r.status !== 200) throw new Error(`isPlaying failed: HTTP ${r.status}`);
+    return r.json === true;
+  }
+
+  /** GET /timelines/0/playRange → {timelineIn, timelineOut} | null. */
+  async getPlayRange() {
+    const r = await this.rest('GET', '/timelines/0/playRange');
+    if (r.status !== 200 || !r.json) throw new Error(`getPlayRange failed: HTTP ${r.status}`);
+    return r.json.playRange ?? null;
+  }
+
+  /** PUT /timelines/0/playRange — set bounds or null to clear (whole timeline). */
+  async setPlayRange(range) {
+    const r = await this.rest('PUT', '/timelines/0/playRange', { playRange: range ?? null });
+    if (r.status !== 204 && r.status !== 200) throw new Error(`setPlayRange failed: HTTP ${r.status}`);
+  }
+
+  /**
+   * GET /timelines/0 → the playback timeline: clips[] with clipUniqueId,
+   * frameCount, timelineIn, inTimecode, durationTimecode. Source of truth
+   * for take bounds and (M4) the clip selector.
+   */
+  async getTimeline() {
+    const r = await this.rest('GET', '/timelines/0');
+    if (r.status !== 200 || !r.json || !Array.isArray(r.json.clips)) {
+      throw new Error(`getTimeline failed: HTTP ${r.status}`);
+    }
+    return r.json.clips;
+  }
+
+  async getClips() {
+    const r = await this.rest('GET', '/clips');
+    if (r.status !== 200 || !r.json || !Array.isArray(r.json.clips)) {
+      throw new Error(`getClips failed: HTTP ${r.status}`);
+    }
+    return r.json.clips;
+  }
+
+  /**
+   * Start recording with an explicit clip name (D-9: never auto-numbering),
+   * then VERIFY roll by polling the readback state — the ack proves nothing
+   * (record ack ≠ rolling, up to 5.1 s).
+   * @param {string} clipName without extension (deck appends .mp4)
+   * @returns {Promise<{rolled: boolean, ms: number|null}>}
+   */
+  async record(clipName) {
+    const t0 = Date.now();
+    const ack = await this.rest('POST', '/transports/0/record', { recording: true, clipName });
+    if (ack.status !== 204 && ack.status !== 200) {
+      throw new Error(`record ack failed: HTTP ${ack.status}`);
+    }
+    const deadline = t0 + VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        const rec = await this.getRecord();
+        if (rec.recording === true) {
+          this.state.recording = true;
+          this._emitState();
+          return { rolled: true, ms: Date.now() - t0 };
+        }
+      } catch { /* keep polling; deck may be busy */ }
+      await sleep(VERIFY_POLL_MS);
+    }
+    return { rolled: false, ms: null };
+  }
+
+  /**
+   * Stop playback and verify it (readback, not ack). REST stop halts both
+   * playback and recording on real decks; this path verifies the play side.
+   * @returns {Promise<{stopped: boolean}>}
+   */
+  async stopPlayback() {
+    const ack = await this.rest('POST', '/transports/0/stop');
+    if (ack.status !== 204 && ack.status !== 200) {
+      throw new Error(`stopPlayback ack failed: HTTP ${ack.status}`);
+    }
+    const deadline = Date.now() + VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        if (!(await this.isPlaying())) return { stopped: true };
+      } catch { /* keep polling */ }
+      await sleep(VERIFY_POLL_MS);
+    }
+    return { stopped: false };
+  }
+
+  /**
+   * Stop recording and verify it actually stopped (R-42: never leave a deck
+   * recording). M1 reports the outcome; escalation/alarm is M6 (T6.2).
+   * @returns {Promise<{stopped: boolean}>}
+   */
+  async stop() {
+    const ack = await this.rest('POST', '/transports/0/stop');
+    if (ack.status !== 204 && ack.status !== 200) {
+      throw new Error(`stop ack failed: HTTP ${ack.status}`);
+    }
+    const deadline = Date.now() + VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        const rec = await this.getRecord();
+        if (rec.recording === false) {
+          this.state.recording = false;
+          this._emitState();
+          return { stopped: true };
+        }
+      } catch { /* keep polling */ }
+      await sleep(VERIFY_POLL_MS);
+    }
+    return { stopped: false };
+  }
+
+  /** Close this session permanently (no reconnect). */
+  async close() {
+    this._closing = true;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    const socket = this._socket;
+    this._socket = null;
+    if (socket && !socket.destroyed) socket.destroy();
+    this.state.connected = false;
+    this.state.status = 'OFFLINE';
+    this._emitState();
+  }
+}
