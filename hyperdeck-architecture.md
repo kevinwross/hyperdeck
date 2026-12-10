@@ -127,10 +127,10 @@ Transitions: IDLE→ARMED (gate pass or FMS arm); ARMED→RECORDING (trigger); R
 | **Deck** | `uniqueId` (key), name, ip, model, firmware, capabilityProfile, `chainable`, `isTcMaster`, solo, autoFleet, status, health, disk {free, total, remainingRecordTime}, inputFormat, config {} |
 | **Take** | `id`, `takeName` = `{event}_{round}_{match}_{take}`, matchId, startedAt/endedAt, status (recording→finalizing→verified/degraded/aborted), startTc, durationFrames, `decks[]` {uniqueId, `file` = `{takeName}_{mac4}.mp4`, startTc, frameCount, format, anomaly} |
 | **Tag** | `id`, `takeId`, **`offsetFrames`** (from take startTc — take-anchored, D-4), `absTc` (cached/derived), label, presetLabelId, createdAt/editedAt, source (live/review) |
-| **Settings profile** | decks[], `tcMasterDeckId`, `fileListReferenceDeckId` (defaults to master), tagLabels[6], preRollSec, speedPresets[], playbackDefaultSpeed, shuttleTickMs, autoStopDurationSec, fms {host, key, enabled, failover, postRollSec} |
+| **Settings profile** | decks[], `eventId` (event-scoped persistence id, R-43 — required in armed mode; simulate generates an ephemeral one), `tcMasterDeckId`, `fileListReferenceDeckId` (defaults to master), tagLabels[6], preRollSec, speedPresets[], playbackDefaultSpeed, shuttleTickMs, autoStopDurationSec, fms {host, key, enabled, failover, postRollSec} |
 | **SessionState** (not persisted) | currentTakeId, fleetMode, deck runtime states, solo flags |
 
-**Naming (D-9):** on-deck file = `{takeName}_{mac4}.mp4` where `mac4` = last 4 hex of the deck MAC / `unique id`; **strip `_{mac4}` on readback** to recover the take name. `append timestamp` off fleet-wide (conformance audit).
+**Naming (D-9):** on-deck file = `{takeName}_{mac4}.mp4` where `mac4` = last 4 hex of the deck MAC / `unique id`; **strip `_{mac4}` on readback** to recover the take name. A reused name is never overwritten — the deck renames the new file `{takeName}_{mac4}_{NNNN}`; readback matches the commanded name **and** collision renames and picks the newest (`clipUniqueId`, monotonic per deck; findings §15). `append timestamp` off fleet-wide (conformance audit). Take numbering is seeded at daemon start from the persisted `take-created` events for the current match context (highest persisted take + 1, `TakeManager.highestPersistedTakeNumber`) so a restart never reuses a take name or mis-associates persisted tags; full startup recovery (adopting in-progress takes) is M6/T6.1.
 
 ---
 
@@ -175,8 +175,8 @@ Durable append-only store (JSONL via `node:fs` initially; SQLite optional later)
 
 ## 11. API surface
 
-**HTTP:** `GET /api/state` · `GET /api/decks` · `GET /api/takes` · `GET /api/tags?match=` · `POST /api/fleet/{record,stop,play,seek,speed}` · `POST /api/tags` · `PATCH /api/tags/:id` · `DELETE /api/tags/:id` · `GET/PUT /api/settings` · `POST /api/decks/:id/{solo,autoFleet,identify}` · `POST /api/external/record` (FMS/manual trigger) · `GET /api/audit` · `POST /api/export`.
-**WebSocket push:** deck-state, take-state, tag-added, settings-changed, health, fleet-mode.
+**HTTP (implemented):** `GET /api/state` · `GET /api/decks` · `GET /api/takes` · `GET /api/tags?match=` · `GET /api/fms` (adapter state) · `GET /api/settings` (masked — the FMS key never echoes, R-49) · `GET /` static UI (+ guarded `/shared/*.js`) · `POST /api/fleet/{record,stop,play,seek,load-tag,speed,autostop,extend}` (`play` takes `takeName` optionally — omitted, it plays the currently loaded take; with nothing loaded it refuses loudly) · `PUT /api/settings` (validated key set; unknown keys refused; merges + saves + re-derives orchestrator state; `restartRequired` for roster/master keys) · `POST /api/tags` · `POST /api/tags/restore` (undo) · `POST /api/export` · `PATCH /api/tags/:id` · `DELETE /api/tags/:id` · `POST /api/decks/:id/{solo,autoFleet,control}` (control = D-13-gated transport: record/stop/play/jog/seek, legal only when solo) · `POST /api/fms` (arm/disarm) · `POST /api/external/record` (FMS match-start when `matchId` is given; manual record-all otherwise) · `POST /api/external/match-stop`. Snapshot carries `match` (session context), `autoStop` ({on, budgetSec, remainingSec}), `tcMasterDeckId`; deck state carries `tcInput`/`fileFormat` (verified `configuration` readback). **Planned (M6):** `POST /api/decks/:id/identify` (gated on fw 9.0.2 — no verified primitive), `GET /api/audit`.
+**WebSocket push:** on connect `{type:'state', state}`; plus a periodic full-state `state` push every 500 ms (field rounds 7–8: event-only pushes left clients stale mid-play, and 500 ms matches the TC monitor's sample interval so every push carries fresh TC); then `deck-state`, `fleet-mode`, `fleet-event` (record-all, stop-all, seek, play, playback-ended, gate-abort, still-recording, rejoin, deck-added/deck-removed/deck-add-failed, tag-captured/tag-duplicate/tag-loaded, take-state — plus tag mutations as `fleet-event` with a `kind` field: tag-added/tag-updated/tag-deleted/tag-restored), and `tag-error`. The FMS adapter's `fms-*` events are programmatic-only for now (rehearsal observability = the visible fleet effects; WS forwarding is M6 polish). (`settings-changed`/`health` arrive with the M6 settings writer.)
 **Auth (D-15):** optional PIN / shared secret; stated bind address; no destructive action from a remote client without confirm.
 
 ---
@@ -202,7 +202,9 @@ hyperdeck/
       naming.js              take name + mac4 suffix/strip
     ui/                      static, served; port of merged prototype
       index.html  app.js  styles.css
-    shared/                  TC math, naming, constants (used by daemon + UI + tests)
+    shared/                  TC math, naming, constants, ws-server (minimal RFC 6455;
+                             Node ships a WS client but no server — zero-dep constraint)
+                             (used by daemon + UI + tests)
   test/                      node:test unit tests
   tools/fake-deck-server.js  simulates N decks (dev, scale, failure injection)
   probes/                    existing bench probes (kept; source of proven discipline)

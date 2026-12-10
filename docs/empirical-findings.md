@@ -270,6 +270,139 @@ The internal-clock unit's deviation (max |Δ| = 3 fr ≈ 0.05 s) is the **same m
 
 ---
 
+## 14. M3 bench verification — seek / play / speed / solo (2026-12-08T18:25-08:00)
+
+**Setup:** real fleet (.153 master, .227/.151/.238 slaves; firmware 9.0.2, 1080p60), driven through the production orchestrator (`tools/bench-play.js`: record → bounded play → seek sweep → speed → solo stop). Testbench allocated to this session. Gate result in `hyperdeck-impl.md` (Gate M3 passed).
+
+### Two TC coordinate spaces; `display` semantics depend on deck state `[VERIFIED]`
+
+- **Idle/preview:** `display` TC (REST + Ethernet) = the live chain TC — advances with the chain (observed 15:06:14:41 → :56 over 1.2 s).
+- **Positioned/stopped (after `goto`, not playing):** `display` = the **content TC at the landed position** = containing clip's `inTimecode` + (position − clip `timelineIn`), and it is **frozen while stopped**. Verified on .153: goto 169099 → `display` 00:03:06:58 = old clip's inTc 00:00:00:00 + 11219 fr (187 s) into the clip.
+- **`preview: enable: true`** (Ethernet; response `200 ok`): status → `preview`; `display` returns to the live chain TC; **the playback position is preserved**.
+- **Consequence:** the TC lockstep gate is only provable in preview. A positioned/stopped deck samples as FROZEN on `display` — the gate fails safe (aborts), which is correct; bench tooling enables preview at start.
+- **Two TC fields in Ethernet `transport info` (2026-12-09, armed bring-up):** `display timecode` = the live chain TC (preview/idle, matches REST `display`); the bare `timecode` goes stale/position-related when idle — observed frozen at the last recording's TC (21:50:49:37) while the chain ran ~10 h ahead (07:45:49:00). Controller rule: read chain TC from `display timecode` / REST `display`, never the bare field (`deck-session.resync` prefers it; the monitor refreshes the session TC cache each sample so UI readouts stay live).
+
+### Clip table join + timeline rebuild behavior `[VERIFIED]`
+
+- `/clips` entry keys: `clipUniqueId`, `codecFormat`, `durationTimecode`, `filePath`, `fileSize`, `frameCount`, `videoFormat`, and `startTimecode` — **`startTimecode` is present only on recent clips** (older entries lack the field entirely). Take verify reads right after recording, as built.
+- `/timelines/0` entry keys: `clipIn`, `clipUniqueId`, `durationTimecode`, `frameCount`, `inTimecode`, `timelineIn`, `timelineInTimecode` (the position expressed as TC).
+- **Join key: `clipUniqueId`**; for a recorded take, `/timelines/0` `inTimecode` === `/clips` `startTimecode` (verified on all four decks).
+- **Rebuild lag:** after a recording, `/timelines/0` can list the new clip (inTimecode + frameCount) **before assigning `timelineIn`** (observed on the three slaves; the master reflected faster). Anything mapping TC→timeline or bounding a playrange must wait for a **finite `timelineIn`**, not just the entry's presence.
+- **Timeline order is NOT chronological:** the newest take appends contiguously after the previous take, yet older clips (the 04:xx-era ones) sit beyond it on every deck. Never assume the take's position from table order; the rebuild also renumbers positions between runs.
+
+### Playrange + play behavior `[VERIFIED]`
+
+- `playrange set: timeline in: N timeline out: M` — honored. The **out point is exact**; the **in point snaps down ~50–54 frames** (observed −53/−54/−50/−54 across the four decks) → ~0.9 s of pre-roll slack at play start. Readback (REST `/timelines/0/playRange`) shows the snapped values — readback is truth.
+- **`playrange set: clip id: N` is IGNORED by hardware** (empty response; playback then ran unbounded to the timeline end). The bounded timeline in/out is the proven one-take-per-play variant (R-47/D-2).
+- `play:` combinable parameters are accepted (`play: speed: N [single clip: true] [loop: true] [timeline: N]`), but **`single clip: true` alone did not start playback** on the tested deck (goto landed exact; position frozen). Treat the single-clip variant as unverified on hardware; use bounded playranges.
+- Playback ending at the range end: position holds at out−1 (REST plane), `isPlaying` false, stable — no auto-return to preview (E-8 data).
+- Ethernet responses to playrange/play commands are empty or minimal — **verify by readback only**, never by response text.
+
+### Seek sweep `[VERIFIED]`
+
+- Four targets (last-clip start TC, last-clip mid, past-timeline-end clamp, first-clip mid) × four decks through the clip-table map + `goto: timeline: N` + readback: **all deltas 0** (frame-exact), including the clamped past-end target (lands exactly at the table end).
+- Prior observation: one deck (.153) once refused `goto: timeline: 0` (degenerate frame-0 target; three readbacks showed the stale position). `gotoTimeline` now re-commands up to 3 attempts with settle time; the case did not recur with non-degenerate targets.
+
+### Speed `[VERIFIED — E-9 rate side resolved]`
+
+- `play: speed: 50` → speed field 0.5, advance **32 fr/s** (expected ~30 in a 1 s window); mid-play change to `speed: 200` → field 2.0, advance **120 fr/s (exact)**. **Speed field == physical rate**; mid-play change takes effect immediately via a fleet-wide `play: speed: N`.
+- Negative/reverse values untested (E-9 remainder). A short (400 ms) measurement window at 50% read 22 fr — play-start latency dominates short windows; measure over ≥1 s.
+
+### Solo stop-at-clip-end (R-32) `[VERIFIED]`
+
+- Solo deck: `goto` to the clip start frame-exact (1 attempt), bounded playrange [in, in+fc], `play: speed: 200`: stopped at the clip end (REST position 338615 ≤ out 338616), held stable over 400 ms+, **no advance into the next clip**. Fleet seek skipped the solo deck (R-28 masking).
+
+### Post-take verify on hardware `[VERIFIED]`
+
+- Take verify (read ~4 s after stop): per-deck start TCs within 4 frames (15:17:02:52–:56), frameCounts 350–354 vs commanded 300 (5 s) — the +50–54 fr is roll/stop latency (record ack ≠ rolling, §2); duration deviation inside the max(2 s, 25%) tolerance.
+
+---
+
+## 15. M4 bench verification — live tags / load-ready / export (2026-12-08T21:08–21:15-08:00)
+
+Runner: `tools/bench-tags.js` (three bench runs; the last **BENCH CLEAN**), through the production orchestrator against the real 4-deck fleet.
+
+### Clip-name collision: the deck renames, never overwrites `[VERIFIED — E-3]`
+
+- Reusing a take name (daemon restart, same event/round/match/take) leaves the old file in place and renames the new clip `{name}_{NNNN}`: `bench_tags_0_1_CC1B.mp4` (run 1), `..._0001.mp4` (run 2), `..._0002.mp4` (run 3) all present in `/clips` simultaneously.
+- `/clips` entries carry `clipUniqueId` — **monotonic per deck** — but the list is **not sorted** (observed order 14, 12, …, 72). Never infer recency from list order.
+- Controller rule: verify/tag-anchor matching must match both the commanded name and collision renames, and pick the newest (`clipUniqueId`; `startTimecode` fallback). First-match anchored a take to a stale clip — tag offsets landed minutes off. Fixed + regression-tested (`test/fleet-record.test.js`).
+
+### Record issued right after a take stop: refused / unconfirmed while finalizing `[OBSERVED — 2 runs]`
+
+- A take-2 record issued ~8 s after take-1's stop: `.238` (7c2e0d193a1e) returned **HTTP 400** (run 2), then left the roll **unconfirmed** (run 3); the other three decks rolled both times. Consistent with the deck still finalizing the previous file.
+- Controller rule: policy (b) — flag the deck, continue the take k/n, never assume. The FMS post-roll re-arm (T5.3) and the record-start budget (E-6) must tolerate this window.
+
+### `display` TC during recording = live chain TC `[VERIFIED — E-5 field data]`
+
+- Master `display` advanced 21:13:48:09 → 21:13:51:14 while the fleet rolled (read mid-record); the tag anchor taken from `display` during RECORDING is the live chain TC (source `live`). Full tag-fidelity acceptance at event time is operator judgment.
+- Offsets backfilled from the take startTc: 14 / 199 / 380 fr at ~0.2 / 3.3 / 6.3 s capture times — roll skew −2…+14 fr across runs (display at press can sit slightly ahead of or behind the clip anchor).
+
+### Deck state after a recording stop `[VERIFIED — E-8]`
+
+- All four decks sat in `preview` immediately after the recording stop (observed in three runs). This differs from bounded-play end, where the deck holds the end position (§14).
+- After a `loadTag` seek (positioned state), positioned+stopped decks read frozen position-relative display TC and the monitor scores them master-bad — restore `preview: enable: true` (position preserved) before the next gate (§14 discipline).
+
+### Load-ready on hardware `[VERIFIED — D-21/D-22]`
+
+- Idle click: `targetTc` = tag − 2 s preRoll, clamped into the take bounds; fleet READY; `loaded` = `{tagId, takeName, targetTc, file, seeked}`.
+- During RECORDING: the click is inert and the reason names the mode ("fleet is RECORDING; tag click does not seek (D-21)").
+
+### Export round-trip `[VERIFIED]`
+
+- json/csv/m3u8 written to `data/exports/`, re-read byte-identical; counts + parsed fields verified.
+
+---
+
+## 16. M5 bench verification — solo / rejoin / FMS + discovery (2026-12-08T21:45–21:50-08:00)
+
+Runners: `tools/discover.js` (read-only) + `tools/bench-solo-fms.js` (**BENCH CLEAN**, 18/18 checks), through the production orchestrator + FMS adapter against the real 4-deck fleet.
+
+### `device info` field inventory `[VERIFIED — read-only discovery]`
+
+- All four decks report: `protocol version: 1.19`, `model: HyperDeck Studio HD Mini`, `unique id` (bare 12-hex), `slot count: 3`, `software version: 9.0.2`, `name`. This is the input set for the T6.5 conformance audit.
+- A silent host (nothing at .250) → clean `connect/preamble timeout` entry; discovery runs hosts concurrently and never hangs the scan.
+
+### Solo / rejoin / FMS on hardware `[VERIFIED — no protocol surprises]`
+
+- Solo masking (the fleet record skips the solo deck — no result row), fleet stop including the solo deck (R-31), the solo deck recording itself (D-13 live transport), auto-fleet rejoin at record-start (resync + participate, 4/4), FMS mock match-start auto-start (4/4, matchId on the take record), duplicate ignored, 2 s post-roll deferral → auto-stop → take **verified**. All first-try.
+- E-19 cross-reference: with a ~4 s finalize window after stops (plus stopAll's 4 s verify delay), zero record refusals across four record commands — the bench-tags `.238` HTTP 400 stays deck-specific and unmeasured (E-19 open).
+
+---
+
+## 17. M5.5 telemetry probe — configuration verified; SD + identify absent on fw 9.0.2 (2026-12-09T08:25-08:00)
+
+Read-only probes against .153 (master) before wiring the prototype UI's deck telemetry (M5.5 / T5.5.6 gating data).
+
+### Ethernet `configuration` — TC-role source `[VERIFIED]`
+
+- `configuration` returns: `timecode input: internal`, `timecode output: clip`, `timecode preference: default`, `timecode preset: 00:00:00:00`, `video input: SDI`, `file format: H.264Medium`. This is the readback the deck cards' master/slave-ext/slave-int labels render from (`deck-session.resync` → `state.tcInput` / `state.fileFormat`).
+- Armed fleet readbacks (2026-12-09): .153 internal (TC master), .151 internal, .227 external, .238 external — the chain's role split is visible per deck, exactly what the UI needs.
+
+### SD slot / fill telemetry — no source `[VERIFIED ABSENT]`
+
+- Ethernet `disk info`, `storage info`, `sd info` → `100 syntax error` (command not in the fw 9.0.2 protocol).
+- REST `/system/storage`, `/system/status`, `/system/disk`, `/system/info`, `/storage` → 404 HTML; `/system/product` → 200 `{deviceName, productName, softwareVersion}` only.
+- Consequence: the prototype's SD fill tubes / active-slot LEDs / pct readouts render **gated** (dashed, dim, loud title), never faked. If a future firmware exposes a source, wire it through `resync` and the `sdFillTier` model lights up unchanged.
+
+### `identify: enable|disable` — not in protocol `[VERIFIED ABSENT]`
+
+- Both forms → `100 syntax error`. The identify pin renders gated with the reason; the planned `POST /api/decks/:id/identify` (architecture §11, M6) stays unbuilt until a verified primitive exists.
+
+### Field addendum — the frozen-TC trap, and the preview restore (2026-12-09T09:12–09:22-08:00)
+
+- After Kevin's take runs, all four decks sat in **stopped + positioned**: `transport info` reported `status: stopped`, `reference locked: false`, and both `display timecode` and REST `display` **frozen** at the position TC (~18 min stale, slaves ~7 s behind the master). The TC monitor classified all four FROZEN and the fleet health light went red — correct detection of a real deck state, but the operator read it as "the LCD never updates".
+- `preview: enable: true` on all four decks restored the live chain TC (readback: displays jumped to 09:20:48 and advanced 4 s later). **.151's preview transition took longer than ~6 s** to start advancing (first two reads still stale, then live on both planes) — allow a settle window before judging a restore failed. The bare `timecode` field stayed at the old position value on every deck throughout (consistent with the §14 two-field rule).
+- Daemon fix (M5.5 field): `stopAll` now preview-restores every deck (best effort, policy b, flagged in the result rows) so the LCD readout and the monitor's advancing check return to live after every take instead of freezing forever.
+
+### Field addendum 2 — status field lies during roll and play; REST TC surface (2026-12-09T18:12–18:30-08:00)
+
+- `[VERIFIED — deterministic trace, tools/api-trace.js]` On fw 9.0.2 the Ethernet `transport info` `status` field reads **`IDLE` during recording AND during bounded play** (every sample of a 2:30 record and a 150 s bounded play). Roll state lives in the separate `recording` boolean; play state has no per-deck field — the fleet mode is the only play signal. Never derive a transport label from `status`.
+- `[VERIFIED]` The REST TC surface is `GET /control/api/v1/transports/0/timecode` → `{display, timeline}`; there is **no** `/transports/0/display` endpoint (404). `display` is the same value the Ethernet `display timecode` cache carries — the two planes agreed to the frame on every trace sample (record, idle, READY-positioned, playing).
+- `[OBSERVED — open anomaly]` A positioned+stopped deck's `display` held a hours-old position TC (take end-TC of an earlier session's take, matching its clip length exactly) in one UI readout during a playback transition; the deterministic trace did not reproduce it. If a frozen readout ever disagrees with the other plane by hours, suspect a stale positioned readout first (compare `transport info` status + the other plane before trusting either).
+
+---
+
 ## Repro
 
 ```
@@ -281,4 +414,8 @@ node probes/position-sweep-eth.js 25000 25100 192.168.10.153 60   # Ethernet pos
 node probes/position-sweep.js 25000 25100 192.168.10.153 60       # REST position sweep
 node probes/fanout-record.js fanout 15                            # 4-unit TC liveness GATE (hard abort) + fan-out record + sync report (§11/§12)
 node probes/tc-compare.js 12 5000 60                               # internal-clock vs chain TC accuracy (§13); raise samples/interval for a soak
+node tools/bench-play.js                                            # M3 gate runner: record → bounded play → seek sweep → speed → solo stop (§14; writes one short clip)
+node tools/bench-tags.js                                            # M4 gate runner: live tags → load-ready → export (§15; writes two short takes)
+node tools/discover.js --ips 192.168.10.153,192.168.10.227,192.168.10.151,192.168.10.238   # R-54 read-only discovery (§16)
+node tools/bench-solo-fms.js                                        # M5 gate runner: solo mask / stop override / rejoin + FMS mock (§16; writes three short takes + one solo recording)
 ```

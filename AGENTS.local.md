@@ -6,7 +6,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Plan
 
-**Status.** approved (direction); implementation scaffolding not yet started.
+**Status.** approved (direction); M1–M5 implemented and gate-passed 2026-12-08; **M5.5 (full prototype UI) implemented and gate-passed 2026-12-09** (sim 108/108 + bench read-only probe + render capture; SD telemetry + identify GATED on fw 9.0.2 — findings §17); M6 hardening next — see `hyperdeck-impl.md` for milestone status.
 
 **Authoritative for.** `hyperdeck-plan.md` (requirements R-IDs, decision register D-IDs, experiment register E-IDs) and `hyperdeck-architecture.md` (module layout, state machines, data model, pipelines). Read plan §3 + §6 and architecture §1–§7 before implementing; the rest is background.
 
@@ -14,7 +14,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Definition of done
 
-- [ ] Tests pass: `node --test test/` (once tests exist; none yet)
+- [x] Tests pass: `node --test test/` (114 tests as of 2026-12-09 field round 4; keep green each milestone)
 - [ ] Lint/type checks: none configured yet (add when tooling lands)
 - [ ] Documentation updated for any change to behavior, configuration, or public interface (plan / architecture / findings in the same change)
 - [ ] Bench-touching probes run read-only-clean (e.g. `node probes/tc-compare.js`)
@@ -43,8 +43,8 @@ Target-specific notes:
 
 ## Environment
 
-**Build entry point.** None yet (pre-implementation). Probes run directly: `node probes/<script>.js`. When the daemon lands, add an npm build/start entry + a doctor and record it here.
-**Doctor.** None yet (no compiled toolchain; pure JS). Runtime readiness check: `node --version`.
+**Build entry point.** `npm test` (= `node --test test/`) for checks; `npm run simulate` (= `node src/daemon/index.js --simulate`) boots the daemon with the in-process fake fleet. Probes still run directly: `node probes/<script>.js`. No compile step (pure JS).
+**Doctor.** `node --version` (no compiled toolchain; pure JS). Runtime readiness check.
 **Toolchain.** Node.js v26.13.1, resolved as the machine-default `node` (verified by running probes this session). No compiler required.
 **Verified on** the Windows dev machine at 2026-12-08: `node probes/tc-compare.js 12 5000 60` → ran clean.
 **Install (requires approval).** Node.js on any new host. No other dependencies for v1 (pure-JS JSONL persistence; zero native modules).
@@ -55,4 +55,12 @@ Target-specific notes:
 - Record ack ≠ rolling (0.1–5.1 s): poll record state; never time from acks (findings §2).
 - Ethernet: one persistent socket per deck + `watchdog: period: 0`; after any reconnect, re-read state (findings §4).
 - DHCP drifts addresses: key decks by `unique id`, never IP or name (testbench §1).
+- After positioning, `display` TC is position/content-relative and frozen while stopped — the TC gate is only provable in preview; `preview: enable: true` restores chain-TC display, position preserved (findings §14).
+- Ethernet `transport info` carries two TC fields: `display timecode` is the live chain TC (preview/idle); the bare `timecode` goes stale/position-related when idle (bench 2026-12-09: frozen ~10 h behind). Read chain TC from `display timecode` / REST `display`, never the bare field.
+- `/timelines/0` publishes a new clip before assigning `timelineIn`, and timeline order is not chronological — wait for a finite `timelineIn`; never assume take position from table order (findings §14).
+- A reused clip name is never overwritten: the deck renames the new file `{name}_{NNNN}` and `/clips` lists are unsorted — match commanded name + renames and pick newest by `clipUniqueId` (monotonic); first-match anchors takes to stale clips (findings §15).
+- A `record` issued seconds after a take stop can be refused (HTTP 400) or left unconfirmed while the deck finalizes the previous file — flag per policy (b), never assume the roll (findings §15, E-19).
+- After a take — or after a **natural playback end** — the decks sit stopped + positioned and their `display` TC FREEZES at the position TC (findings §14/§17) — `stopAll` and the playback-end watcher preview-restore (`preview: enable: true`) so readouts return to the live chain TC; a restore can take ~6 s on the internal-clock deck (.151). Never judge a frozen readout a UI bug without checking `transport info` status first.
+- fw 9.0.2 `transport info` `status` reads `IDLE` during recording AND bounded play — roll/play state comes from the `recording` flag and fleet mode, never from `status` (field round 4 trace, 2026-12-09; the UI's card mode keys off both).
+- Windows: killing the daemon's background job leaves its `node` child orphaned and holding port 8383 (EADDRINUSE on relaunch) — free the port by pid (`Get-NetTCPConnection -LocalPort 8383`) before restarting (hit twice, 2026-12-09).
 - Linux/Pi are case-sensitive: ESM import specifiers must match on-disk case exactly.
