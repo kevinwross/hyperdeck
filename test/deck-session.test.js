@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startFakeFleet } from '../tools/fake-deck-server.js';
-import { DeckSession } from '../src/daemon/deck-session.js';
+import { DeckSession, parseSlotInfo } from '../src/daemon/deck-session.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -42,6 +42,65 @@ test('session connects, sends watchdog-off, and resyncs state', async (t) => {
   assert.equal(session.state.deviceInfo.model, 'HyperDeck Studio HD Mini');
   assert.match(session.state.timecode ?? '', /^\d{2}:\d{2}:\d{2}:\d{2}$/);
   assert.equal(session.state.recording, false);
+  // Storage telemetry (field round 11): the REST /media plane is primary —
+  // resync parses /media/workingset into state.media and reads the active
+  // record target from /media/active.
+  assert.equal(session.state.media.source, 'rest');
+  assert.equal(session.state.media.workingset.length, 1);
+  assert.equal(session.state.media.workingset[0].deviceName, 'sd1');
+  assert.equal(session.state.media.workingset[0].activeDisk, true);
+  assert.equal(session.state.media.workingset[0].totalSpace, 128031129600);
+  assert.equal(session.state.media.activeIndex, 0);
+});
+
+test('storage telemetry falls back to Ethernet `slot info` when the REST media plane is down', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  await deck.dropRest();
+  const session = makeSession(deck);
+  t.after(() => session.close());
+
+  await session.connect(); // Ethernet alone must still connect
+  assert.equal(session.state.media.source, 'unavailable', 'failed REST media → fallback marker');
+  assert.equal(session.state.slots.length, 1, 'Ethernet `slot info` fallback must parse');
+  assert.equal(session.state.slots[0].slotId, 1);
+  assert.equal(session.state.slots[0].status, 'mounted');
+  assert.equal(session.state.slots[0].totalBytes, 128031129600);
+});
+
+test('parseSlotInfo reads bench-verbatim `slot info` replies', () => {
+  const raw = [
+    '500 connection info:',
+    'protocol version: 1.19',
+    'model: HyperDeck Studio HD Mini',
+    '',
+    '202 slot info:',
+    'slot id: 1',
+    'slot name: sd1',
+    'device: sd1',
+    'status: mounted',
+    'volume name: UNTITLED',
+    'recording time: 39269',
+    'video format: 1080p60',
+    'blocked: false',
+    'remaining size: 232500625408',
+    'total size: 255865126912',
+    '',
+  ].join('\n');
+  assert.deepEqual(parseSlotInfo(raw), [{
+    slotId: 1,
+    slotName: 'sd1',
+    device: 'sd1',
+    status: 'mounted',
+    volumeName: 'UNTITLED',
+    recordingTimeSec: 39269,
+    videoFormat: '1080p60',
+    blocked: false,
+    remainingBytes: 232500625408,
+    totalBytes: 255865126912,
+  }]);
+  assert.deepEqual(parseSlotInfo('100 syntax error'), [], 'a refusal parses to no slots');
 });
 
 test('session record/stop verify against the readback state, not the ack', async (t) => {

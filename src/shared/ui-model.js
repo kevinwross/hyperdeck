@@ -21,6 +21,85 @@ export function sdFillTier(pct) {
   return 'green';
 }
 
+/**
+ * SD slot fill from a `slot info` record (field round 9, 2026-12-09): used
+ * percent = (total − remaining) / total. Null whenever the deck gave no
+ * usable sizes — the UI gates those gauges instead of guessing.
+ * @param {{remainingBytes?: number|null, totalBytes?: number|null}} slot
+ */
+export function sdUsedPct(slot) {
+  const total = Number(slot?.totalBytes);
+  const remaining = Number(slot?.remainingBytes);
+  if (!Number.isFinite(total) || !Number.isFinite(remaining) || total <= 0) return null;
+  if (remaining > total) return null; // implausible reply — never invent a fill
+  return ((total - remaining) / total) * 100;
+}
+
+/**
+ * The slot the deck is using: the first mounted, unblocked slot in the
+ * `slot info` reply order. The bench decks enumerate exactly one mounted
+ * slot each (field round 9), so the enumerated slot IS the in-use slot; if a
+ * future deck ever mounts two, the first mounted one leads and the ambiguity
+ * stays visible rather than guessed.
+ * @param {Array<object>} slots
+ */
+export function inUseSlot(slots) {
+  if (!Array.isArray(slots)) return null;
+  return slots.find((s) => s && s.status === 'mounted' && s.blocked !== true) ?? null;
+}
+
+/**
+ * Unified storage-slot view for the deck cards' gauges (field round 11).
+ * PRIMARY: the deck's REST /media workingset — every disk slot including USB
+ * and NAS devices, with the active record target's `activeDisk` flag.
+ * FALLBACK: Ethernet `slot info` (active slot only; in use = first mounted,
+ * unblocked). Entries are null for empty slots; sizes are bytes under the
+ * same names sdUsedPct reads. Source label lets the UI word its gates truth.
+ * @param {object} deck deck state snapshot ({ media?, slots? })
+ * @returns {Array<object|null>} one entry per working-set index, reply order
+ */
+export function storageSlots(deck) {
+  const media = deck?.media;
+  if (media && media.source === 'rest' && Array.isArray(media.workingset)) {
+    return media.workingset.map((e, i) => (e ? {
+      index: Number.isInteger(e.index) ? e.index : i,
+      device: e.deviceName ?? null,
+      volume: e.volume ?? null,
+      remainingBytes: Number.isFinite(e.remainingSpace) ? e.remainingSpace : null,
+      totalBytes: Number.isFinite(e.totalSpace) ? e.totalSpace : null,
+      active: e.activeDisk === true,
+      clipCount: Number.isFinite(e.clipCount) ? e.clipCount : null,
+      source: 'rest',
+    } : null));
+  }
+  const slots = Array.isArray(deck?.slots) ? deck.slots : [];
+  const inUse = inUseSlot(slots);
+  return slots.map((s) => ({
+    index: (Number.isInteger(s.slotId) ? s.slotId : 1) - 1,
+    device: s.device ?? s.slotName ?? null,
+    volume: s.volumeName ?? null,
+    remainingBytes: s.remainingBytes ?? null,
+    totalBytes: s.totalBytes ?? null,
+    active: inUse !== null && s === inUse,
+    clipCount: null,
+    source: 'eth',
+  }));
+}
+
+/**
+ * LCD storage label for a gauge slot (Kevin 2026-12-09: "SD 1, SD 2, USBC").
+ * Indices 0/1 are the SD slots; index 2+ keys off the device name — USB
+ * devices read USBC, NAS shares read NAS, anything else stays generic.
+ */
+export function slotLcdLabel(slot, index) {
+  if (index === 0) return 'SD 1';
+  if (index === 1) return 'SD 2';
+  const device = String(slot?.device ?? '').toLowerCase();
+  if (device.includes('usb')) return 'USBC';
+  if (device.includes('nas')) return 'NAS';
+  return `EXT ${index + 1}`;
+}
+
 /** One keyframe = 1 s of footage at the 60 fps fleet standard (prototype). */
 export const KEYFRAME_FRAMES = 60;
 /** Jog-wheel steps (prototype): forward nudges +1 frame, back jumps −1 keyframe. */

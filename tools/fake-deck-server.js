@@ -10,7 +10,8 @@
 //   - REST API on an HTTP port (real decks: 80, base /control/api/v1):
 //     GET/POST /transports/0/record, POST /transports/0/stop,
 //     GET /transports/0/timecode, GET /transports/0/inputVideoFormat,
-//     GET /transports/0/record, GET /clips, GET /system/product.
+//     GET /transports/0/record, GET /clips, GET /system/product,
+//     GET /media/workingset, GET /media/active, GET /media/external.
 //   - WebSocket at /websocket on the REST port: pushes {type:'deck-state', deck}
 //     on connect and on every recording-state change.
 //
@@ -281,6 +282,30 @@ class FakeDeck {
         '',
       ].join('\n');
     }
+    if (cmd === 'slot info') {
+      // Bench-verified 2026-12-09 (field round 9, all four decks): `slot info`
+      // enumerates mounted slots with remaining/total bytes. The real reply
+      // carries a `500 connection info` preamble and a `202 slot info` header;
+      // the fake mirrors both so parsers see field-faithful text.
+      return [
+        '500 connection info:',
+        'protocol version: 1.19',
+        'model: HyperDeck Studio HD Mini',
+        '',
+        '202 slot info:',
+        'slot id: 1',
+        'slot name: sd1',
+        'device: sd1',
+        'status: mounted',
+        'volume name: UNTITLED',
+        'recording time: 18646',
+        'video format: 1080p60',
+        'blocked: false',
+        'remaining size: 110553858048',
+        'total size: 128031129600',
+        '',
+      ].join('\n');
+    }
     if (cmd === 'transport info') {
       const pos = Math.round(this.position());
       return [
@@ -456,6 +481,30 @@ class FakeDeck {
     }
     if (p === `${REST_BASE}/clips`) {
       return sendJson(200, { clips: this.clips });
+    }
+    // ---- Storage media plane (field round 11; shapes bench-verified on
+    // .151/.227 2026-12-09). One mounted sd1 with bench-verbatim sizes; no
+    // external devices (the fake has no USB/NAS).
+    if (p === `${REST_BASE}/media/workingset`) {
+      return sendJson(200, {
+        size: 1,
+        workingset: [{
+          activeDisk: true,
+          clipCount: this.clips.length,
+          deviceName: 'sd1',
+          index: 0,
+          remainingRecordTime: 18646,
+          remainingSpace: 110553858048,
+          totalSpace: 128031129600,
+          volume: 'UNTITLED',
+        }],
+      });
+    }
+    if (p === `${REST_BASE}/media/active`) {
+      return sendJson(200, { deviceName: 'sd1', workingsetIndex: 0 });
+    }
+    if (p === `${REST_BASE}/media/external`) {
+      return sendJson(200, { devices: [] });
     }
     // ---- M3: playback / timeline routes ----
     if (p === `${REST_BASE}/transports/0/playback`) {

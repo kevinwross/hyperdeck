@@ -138,6 +138,24 @@ test('fake fleet: websocket pushes deck-state on connect and on record change', 
   ws.close();
 });
 
+test('fake fleet: media plane mirrors the bench-verified REST shapes', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const base = `http://127.0.0.1:${fleet.decks[0].restPort}/control/api/v1`;
+
+  const ws = await (await fetch(`${base}/media/workingset`)).json();
+  assert.equal(ws.size, 1);
+  assert.equal(ws.workingset[0].deviceName, 'sd1');
+  assert.equal(ws.workingset[0].activeDisk, true);
+  assert.equal(ws.workingset[0].totalSpace, 128031129600);
+
+  const active = await (await fetch(`${base}/media/active`)).json();
+  assert.deepEqual(active, { deviceName: 'sd1', workingsetIndex: 0 });
+
+  const ext = await (await fetch(`${base}/media/external`)).json();
+  assert.deepEqual(ext.devices, [], 'the fake has no USB/NAS devices');
+});
+
 test('fakeUniqueId is MAC-format and stable; formatFrames round-trips', () => {
   const id = fakeUniqueId(3);
   assert.match(id, /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/);

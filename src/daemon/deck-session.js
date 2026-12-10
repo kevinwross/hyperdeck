@@ -37,6 +37,41 @@ export function parseFields(text) {
   return out;
 }
 
+/**
+ * Parse `slot info` replies (fw 9.0.2 Ethernet; verified on all four bench
+ * decks 2026-12-09 field round 9 — the M5.5 gate missed this command name
+ * after probing `sd info`/`storage info`/`disk info`). Replies enumerate
+ * mounted slots as `N slot info:` blocks; sizes are bytes. Numeric fields
+ * parse strictly; anything missing stays null so the UI gates, never guesses.
+ * @param {string} text raw Ethernet response
+ * @returns {Array<object>} one record per block, in reply order
+ */
+export function parseSlotInfo(text) {
+  const out = [];
+  const re = /^(\d+) slot info:\s*\r?\n((?:[A-Za-z][A-Za-z0-9 _-]*:[^\n]*\r?\n?)+)/gm;
+  let m;
+  while ((m = re.exec(String(text))) !== null) {
+    const f = parseFields(m[2]);
+    const num = (k) => {
+      const n = parseInt(f[k] ?? '', 10);
+      return Number.isFinite(n) ? n : null;
+    };
+    out.push({
+      slotId: num('slot id') ?? Number(m[1]),
+      slotName: f['slot name'] ?? null,
+      device: f.device ?? null,
+      status: f.status ?? null,
+      volumeName: f['volume name'] ?? null,
+      recordingTimeSec: num('recording time'),
+      videoFormat: f['video format'] ?? null,
+      blocked: f.blocked === 'true',
+      remainingBytes: num('remaining size'),
+      totalBytes: num('total size'),
+    });
+  }
+  return out;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class DeckSession extends EventEmitter {
@@ -65,6 +100,11 @@ export class DeckSession extends EventEmitter {
       tcInput: null, // `timecode input` from `configuration` (M5.5 deck cards)
       fileFormat: null, // `file format` from `configuration` (M5.5 deck LCD row)
       referenceLocked: null, // `reference locked` from transport info (health detail)
+      slots: [], // Ethernet `slot info` fallback: fill/status/slot id (field round 9)
+      // REST /media working set (field round 11): the primary storage plane —
+      // enumerates every disk slot INCLUDING USB/NAS devices, which Ethernet
+      // `slot info` never shows. { workingset: [entry|null], activeIndex, source }
+      media: null,
       deviceInfo: {},
     };
     this._socket = null;
@@ -74,10 +114,18 @@ export class DeckSession extends EventEmitter {
     this._sendChain = Promise.resolve();
     this._reconnectTimer = null;
     this._reconnectAttempt = 0;
+    this._slotTimer = null;
   }
 
   snapshot() {
-    return { ...this.state, deviceInfo: { ...this.state.deviceInfo } };
+    return {
+      ...this.state,
+      deviceInfo: { ...this.state.deviceInfo },
+      slots: this.state.slots.map((s) => ({ ...s })),
+      media: this.state.media
+        ? { ...this.state.media, workingset: this.state.media.workingset.map((e) => (e ? { ...e } : null)) }
+        : null,
+    };
   }
 
   _emitState() {
@@ -122,6 +170,7 @@ export class DeckSession extends EventEmitter {
       this.state.connected = true;
       this.state.status = 'IDLE';
       this._emitState();
+      this.startSlotPoller();
       this.emit('ready');
     } catch (e) {
       this._scheduleReconnect();
@@ -270,8 +319,51 @@ export class DeckSession extends EventEmitter {
     } catch {
       // REST unreachable is not fatal for Ethernet resync; state stays as read.
     }
+    await this.refreshSlots(); // best effort: a silent deck keeps prior slots
     this._emitState();
     return this.snapshot();
+  }
+
+  /**
+   * Read storage telemetry. PRIMARY: REST /media/workingset + /media/active
+   * (field round 11, verified on .151/.227) — enumerates every working-set
+   * disk slot including USB/NAS devices, with the active record target.
+   * FALLBACK: Ethernet `slot info` (active slot only, SD slots only) when the
+   * REST media plane does not answer. Best effort everywhere — a deck that
+   * answers neither keeps its previous read and the UI renders it gated.
+   */
+  async refreshSlots() {
+    try {
+      const ws = await this.getWorkingSet();
+      let activeIndex = null;
+      try {
+        const active = await this.getActiveMedia();
+        activeIndex = Number.isInteger(active?.workingsetIndex) ? active.workingsetIndex : null;
+      } catch {
+        // 204 (no active disk) or unreachable: the workingset's own
+        // activeDisk flags remain the per-entry signal.
+      }
+      this.state.media = {
+        workingset: Array.isArray(ws.workingset) ? ws.workingset : [],
+        activeIndex,
+        source: 'rest',
+      };
+      return;
+    } catch (e) {
+      this.state.media = { workingset: [], activeIndex: null, source: 'unavailable', error: e.message };
+    }
+    try {
+      this.state.slots = parseSlotInfo(await this.send('slot info'));
+    } catch {
+      // keep previous slots; the UI gates the readout
+    }
+  }
+
+  /** 5 s slot poller: fill changes slowly; one cheap Ethernet read per tick. */
+  startSlotPoller() {
+    if (this._slotTimer) return;
+    this._slotTimer = setInterval(() => { this.refreshSlots(); }, 5000);
+    this._slotTimer.unref?.();
   }
 
   // ---- REST client (fresh connection + Content-Length + retries) ----
@@ -325,6 +417,29 @@ export class DeckSession extends EventEmitter {
   async getRecord() {
     const r = await this.rest('GET', '/transports/0/record');
     if (r.status !== 200 || !r.json) throw new Error(`getRecord failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  /**
+   * GET /media/workingset → { size, workingset: [entry|null, ...] }. Entry:
+   * { activeDisk, clipCount, deviceName, index, remainingRecordTime,
+   * remainingSpace, totalSpace, volume } (bytes). Verified live on .151/.227
+   * field round 11; entries are null for empty slots.
+   */
+  async getWorkingSet() {
+    const r = await this.rest('GET', '/media/workingset');
+    if (r.status !== 200 || !r.json) throw new Error(`getWorkingSet failed: HTTP ${r.status}`);
+    return r.json;
+  }
+
+  /**
+   * GET /media/active → { deviceName, workingsetIndex } — the current record
+   * target. 204 means no disk is active; treated as "no target", not failure.
+   */
+  async getActiveMedia() {
+    const r = await this.rest('GET', '/media/active');
+    if (r.status === 204) return null;
+    if (r.status !== 200 || !r.json) throw new Error(`getActiveMedia failed: HTTP ${r.status}`);
     return r.json;
   }
 
@@ -636,6 +751,10 @@ export class DeckSession extends EventEmitter {
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
+    }
+    if (this._slotTimer) {
+      clearInterval(this._slotTimer);
+      this._slotTimer = null;
     }
     const socket = this._socket;
     this._socket = null;

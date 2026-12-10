@@ -16,7 +16,7 @@
   <span><span class="dot" style="background:var(--green)"></span> Status OK</span>
   <span><span class="dot" style="background:var(--yellow)"></span> Attention needed</span>
   <span><span class="dot" style="background:var(--red)"></span> Connection / unit error</span>
-  <span style="margin-left:12px">SD bar: green &lt;90% · yellow ≥90% · red &gt;95% <b>(GATED — no fw 9.0.2 telemetry source)</b></span>
+  <span style="margin-left:12px">SD bar: green &lt;90% · yellow ≥90% · red &gt;95% <b>(3 slots: SD 1, SD 2, USB/NAS — from REST <code>/media/workingset</code>, Ethernet <code>slot info</code> fallback; deck silent → gated)</b></span>
   <span>TC role: <b style="color:#7dffb0">master</b> · <b style="color:#8ecbff">ext</b> · <b style="color:#ffc98e">int</b></span>
 </div>
 
@@ -101,7 +101,7 @@
 <div class="fleet" id="fleet"></div>
 
 <div class="note">
-  Live surface. <b>Fleet Control:</b> AUTO STOP gates +10s; SET configures match/prefix; clicking a clip-selector tag loads it ready-to-play (PLAY stays on Fleet Control); tag labels edit in place (double-click, ≤16 chars); presets (≤8 chars) capture the current TC. <b>Deck cards:</b> transport is status-only on fleet decks (D-13) — solo a deck to drive it; speed presets are solo-only; shuttle/jog grey out during playback (solo decks stay live, R-15). <b>Gated on fw 9.0.2 (bench 2026-12-09):</b> SD fill telemetry and the identify pin have no verified readback/command source — they render gated, never faked. Shuttle/jog commit on release via the frame-exact goto/jog primitives.
+  Live surface. <b>Fleet Control:</b> AUTO STOP gates +10s; SET configures match/prefix; clicking a clip-selector tag loads it ready-to-play (PLAY stays on Fleet Control); tag labels edit in place (double-click, ≤16 chars); presets (≤8 chars) capture the current TC. <b>Deck cards:</b> transport is status-only on fleet decks (D-13) — solo a deck to drive it; speed presets are solo-only; shuttle/jog grey out during playback (solo decks stay live, R-15). <b>SD column:</b> three fill gauges (SD 1 · SD 2 · USB/NAS) with in-use LED and an LCD label naming the active disk; the REST <code>/media/workingset</code> plane is primary (it sees USB/NAS devices Ethernet never enumerates), Ethernet <code>slot info</code> is the fallback — a deck that answers neither renders gated, never faked. <b>Gated on fw 9.0.2:</b> the identify pin has no verified command source — it renders gated, never faked. Shuttle/jog commit on release via the frame-exact goto/jog primitives.
 </div>
 
 <!-- ===== FLEET SETTINGS (MENU) MODAL ===== -->

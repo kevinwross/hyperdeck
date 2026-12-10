@@ -6,7 +6,10 @@
 // submits intents over the HTTP/WS surface and renders what comes back.
 //
 // Gated by design (never faked, loud reasons in titles/toasts):
-//  - SD fill telemetry + identify pin: fw 9.0.2 exposes no verified source
+//  - Storage gauges (3 slots: SD 1, SD 2, USB/NAS): REST /media/workingset
+//    primary, Ethernet `slot info` fallback (verified on all four bench decks,
+//    field rounds 9/11, 2026-12-09). The identify pin remains gated: fw 9.0.2
+//    rejects `identify: enable|disable`.
 //    (bench 2026-12-09: `disk info`/`identify: enable` → 100 syntax error).
 //  - Shuttle/jog commit on release via the frame-exact goto/jog primitives
 //    (documented deviation from the prototype's live drag; E-10 open, the
@@ -16,6 +19,7 @@
 import {
   healthLight, tcRoleLabel, clampLabel, PRESET_LABEL_MAX, TAG_LABEL_MAX,
   clipNodeMeta, readyBannerText, shuttlePctToFrames, shuttleFramesToPct, formatJogFrames,
+  sdFillTier, sdUsedPct, storageSlots, slotLcdLabel,
   setFilenamePreview, KEYFRAME_FRAMES,
 } from '/shared/ui-model.js';
 import { buildSelectorTree, presetLabels } from '/shared/selector-model.js';
@@ -752,7 +756,8 @@ for (const btn of document.querySelectorAll('#export-row button[data-export]')) 
 
 // ---- Deck cards (T5.5.4) ----
 
-const SD_GATED_TITLE = 'SD telemetry GATED — fw 9.0.2 exposes no fill/slot readback (bench 2026-12-09: disk/storage/sd info → 100 syntax error; REST /system/storage → 404). Rendered empty, never faked.';
+const SD_GATED_TITLE = 'No storage telemetry from this deck — neither the REST /media plane nor Ethernet `slot info` answered. Fill, LED, and SD label render empty, never faked.';
+const fmtGb = (bytes) => `${(bytes / 1e9).toFixed(1)} GB`;
 const IDENTIFY_GATED_TITLE = 'identify GATED — fw 9.0.2 protocol rejects `identify: enable|disable` (bench 2026-12-09: 100 syntax error). No verified primitive to bind.';
 
 function deckHealthInfo(deck, s) {
@@ -807,16 +812,19 @@ function buildDeckCard(deck, s) {
   root.className = 'deck';
   root.dataset.deck = deck.uniqueId || deck.name || deck.host;
   root.innerHTML = `
-    <div class="sd-col sd-gated" title="${escapeHtml(SD_GATED_TITLE)}">
-      ${[0, 1].map((i) => `
-        <div class="sd-slot">
-          <div class="sd-led"></div>
-          <div class="sd-tube"><div class="sd-fill" style="height:0%"></div></div>
-          <div class="sd-name">${i + 1}</div>
-          ${i === 0 ? `<div class="identify-pin gated" title="${escapeHtml(IDENTIFY_GATED_TITLE)}">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>
-          </div>` : ''}
-        </div>`).join('')}
+    <div class="sd-col">
+      <div class="sd-slots">
+        ${[0, 1, 2].map((i) => `
+          <div class="sd-slot">
+            <div class="sd-led"></div>
+            <div class="sd-tube"><div class="sd-fill" style="height:0%"></div></div>
+            <div class="sd-name">${i + 1}</div>
+            <div class="sd-pct"></div>
+          </div>`).join('')}
+      </div>
+      <div class="identify-pin gated" title="${escapeHtml(IDENTIFY_GATED_TITLE)}">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>
+      </div>
     </div>
 
     <div class="btn-grid">
@@ -878,6 +886,12 @@ function buildDeckCard(deck, s) {
     mode: root.querySelector('.lcd-mode'),
     format: root.querySelector('.lcd-format'),
     sd: root.querySelector('.lcd-sd'),
+    sdSlots: [...root.querySelectorAll('.sd-slot')].map((slotEl) => ({
+      led: slotEl.querySelector('.sd-led'),
+      tube: slotEl.querySelector('.sd-tube'),
+      fill: slotEl.querySelector('.sd-fill'),
+      pct: slotEl.querySelector('.sd-pct'),
+    })),
     ip: root.querySelector('.lcd-ip'),
     role: root.querySelector('.tc-role'),
     tc: root.querySelector('.lcd-tc'),
@@ -1093,8 +1107,42 @@ function updateDeckCard(card, deck, s) {
   card.mode.className = `lcd-mode ${mode.cls}`;
   card.mode.textContent = mode.label;
   card.format.textContent = deck.fileFormat ?? '—';
-  card.sd.textContent = 'SD —'; // GATED: no slot telemetry on fw 9.0.2
-  card.sd.title = SD_GATED_TITLE;
+  // Storage column (field round 11): REST /media workingset is primary (three
+  // slots, USB/NAS included); Ethernet `slot info` is the fallback. The LCD
+  // label names the ACTIVE disk (SD 1 / SD 2 / USBC); a deck that answers
+  // neither plane keeps every gauge gated-empty — never faked.
+  const slots = storageSlots(deck);
+  const active = slots.find((sl) => sl && sl.active) ?? null;
+  card.sd.textContent = active ? slotLcdLabel(active, active.index) : 'SD —';
+  card.sd.title = active
+    ? `${slotLcdLabel(active, active.index)} · ${active.device ?? '—'} · volume ${active.volume ?? '—'}${active.clipCount != null ? ` · ${active.clipCount} clips` : ''}${active.source === 'rest' ? ' · /media/active' : ' · `slot info` fallback'}`
+    : (deck.media?.source === 'rest'
+      ? 'No active disk — /media/active reports no record target on this deck.'
+      : SD_GATED_TITLE);
+  card.sdSlots.forEach((refs, i) => {
+    const slot = slots.find((sl) => sl && sl.index === i) ?? null;
+    const used = sdUsedPct(slot);
+    const tier = sdFillTier(used);
+    refs.fill.style.height = used == null ? '0%' : `${used.toFixed(1)}%`;
+    refs.fill.className = `sd-fill${tier === 'yellow' ? ' warn' : tier === 'red' ? ' crit' : ''}`;
+    refs.pct.textContent = used == null ? '' : `${Math.round(used)}%`;
+    refs.led.classList.toggle('on', !!slot && slot.active);
+    const name = slot ? slotLcdLabel(slot, i) : `Slot ${i + 1}`;
+    if (slot && used != null) {
+      refs.tube.classList.remove('gated');
+      refs.tube.title = `${name} (${slot.device ?? '—'}): ${used.toFixed(1)}% used · ${fmtGb(slot.remainingBytes)} free of ${fmtGb(slot.totalBytes)}${slot.volume ? ` · volume ${slot.volume}` : ''}${slot.clipCount != null ? ` · ${slot.clipCount} clips` : ''}`;
+    } else {
+      refs.tube.classList.add('gated');
+      const restPlane = deck.media?.source === 'rest';
+      refs.tube.title = !slot
+        ? (restPlane
+          ? `Slot ${i + 1} is empty on this deck's working set (/media/workingset reports no disk)`
+          : (i === 0
+            ? SD_GATED_TITLE
+            : `Ethernet \`slot info\` fallback on this deck enumerates only slot 1 — no slot ${i + 1} to display`))
+        : `${name}: the deck reported no usable sizes — gauge gated, never faked`;
+    }
+  });
   card.ip.textContent = deck.host ?? '—';
   card.ip.title = deck.host ?? '';
 

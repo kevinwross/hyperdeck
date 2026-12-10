@@ -4,10 +4,66 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  sdFillTier, healthLight, tcRoleLabel, clampLabel, PRESET_LABEL_MAX, TAG_LABEL_MAX,
+  sdFillTier, sdUsedPct, inUseSlot, storageSlots, slotLcdLabel,
+  healthLight, tcRoleLabel, clampLabel, PRESET_LABEL_MAX, TAG_LABEL_MAX,
   clipNodeMeta, readyBannerText, shuttlePctToFrames, shuttleFramesToPct,
   jogStepFrames, formatJogFrames, setFilenamePreview, KEYFRAME_FRAMES,
 } from '../src/shared/ui-model.js';
+
+test('sdUsedPct + inUseSlot read `slot info` records (field round 9)', () => {
+  const slot = { slotId: 1, status: 'mounted', blocked: false, remainingBytes: 110553858048, totalBytes: 128031129600 };
+  const pct = sdUsedPct(slot);
+  assert.ok(pct > 13.6 && pct < 13.7, `used pct ≈ 13.65, got ${pct}`);
+  assert.equal(sdUsedPct({ remainingBytes: 100, totalBytes: 0 }), null);
+  assert.equal(sdUsedPct({ remainingBytes: 300, totalBytes: 100 }), null, 'remaining > total is implausible');
+  assert.equal(sdUsedPct(null), null);
+  assert.equal(inUseSlot([slot]).slotId, 1);
+  assert.equal(inUseSlot([{ slotId: 1, status: 'empty' }, { slotId: 2, status: 'mounted' }]).slotId, 2);
+  assert.equal(inUseSlot([{ slotId: 1, status: 'mounted', blocked: true }]), null, 'blocked slots are not in use');
+  assert.equal(inUseSlot([]), null);
+});
+
+test('storageSlots prefers the REST workingset (USB visible) and falls back to `slot info`', () => {
+  // .151-shaped workingset (field round 11): empty slot 0 entry, sd2, usb768.
+  const restDeck = {
+    media: {
+      source: 'rest',
+      activeIndex: 2,
+      workingset: [
+        null,
+        { activeDisk: false, clipCount: 5, deviceName: 'sd2', index: 1, remainingSpace: 128169017344, totalSpace: 128173735936, volume: 'Media' },
+        { activeDisk: true, clipCount: 0, deviceName: 'usb768', index: 2, remainingSpace: 1042057658368, totalSpace: 1048575868928, volume: 'SSD' },
+      ],
+    },
+    slots: [{ slotId: 1, device: 'sd1', status: 'mounted', blocked: false, remainingBytes: 1, totalBytes: 2 }],
+  };
+  const slots = storageSlots(restDeck);
+  assert.equal(slots.length, 3, 'workingset length drives the gauge count');
+  assert.equal(slots[0], null, 'null workingset entries stay null (empty slot)');
+  assert.equal(slots[1].device, 'sd2');
+  assert.equal(slots[1].active, false);
+  assert.equal(slots[2].device, 'usb768');
+  assert.equal(slots[2].active, true);
+  assert.equal(Math.round(sdUsedPct(slots[2])), 1, 'USB sizes normalize onto the sdUsedPct fields');
+
+  // Fallback: no REST plane → Ethernet `slot info` records, in-use = first mounted.
+  const fb = storageSlots({ slots: restDeck.slots });
+  assert.equal(fb.length, 1);
+  assert.equal(fb[0].device, 'sd1');
+  assert.equal(fb[0].active, true);
+  assert.equal(fb[0].source, 'eth');
+
+  assert.deepEqual(storageSlots({}), [], 'no telemetry at all → no gauges');
+});
+
+test('slotLcdLabel: SD 1 / SD 2, then USBC / NAS / EXT by device name', () => {
+  assert.equal(slotLcdLabel({ device: 'sd1' }, 0), 'SD 1');
+  assert.equal(slotLcdLabel({ device: 'sd2' }, 1), 'SD 2');
+  assert.equal(slotLcdLabel({ device: 'usb768' }, 2), 'USBC');
+  assert.equal(slotLcdLabel({ device: 'nas0' }, 2), 'NAS');
+  assert.equal(slotLcdLabel({ device: 'mystery' }, 2), 'EXT 3');
+  assert.equal(slotLcdLabel(null, 2), 'EXT 3');
+});
 
 test('SD fill tiers: green <90 · yellow ≥90 · red >95 (no telemetry → null)', () => {
   assert.equal(sdFillTier(0), 'green');
