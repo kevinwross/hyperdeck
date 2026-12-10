@@ -1,0 +1,4 @@
+{
+  "//": "The bench probes are CommonJS and predate the daemon's ESM package.json. This nested manifest scopes probes/ as CommonJS so `node probes/<script>.js` keeps working; do not convert probes to ESM without re-verifying each on the bench.",
+  "type": "commonjs"
+}

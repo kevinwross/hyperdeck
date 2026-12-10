@@ -3,3 +3,6 @@
 
 # Agent session artifacts
 session-state/
+
+# Runtime data (event store, settings) — owned by the daemon at runtime
+data/

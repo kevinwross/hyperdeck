@@ -1,0 +1,15 @@
+{
+  "name": "hyperdeck-fleet-controller",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fleet controller for racks of Blackmagic HyperDeck recorders (FIRST video replay).",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/daemon/index.js",
+    "simulate": "node src/daemon/index.js --simulate",
+    "test": "node --test test/"
+  }
+}
