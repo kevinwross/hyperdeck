@@ -72,19 +72,20 @@ column more than once — measure the PNG (border color `#4b4b54`, gradient
    user's windows and FMS state as found (FMS sits beside REC's column —
    stray clicks arm/disarm it silently).
 
-## Selector caveat (open app-side issue)
+## Selector behavior (fixed 2026-12-21)
 
-A newly-CURRENT take head may render **collapsed** (no tag row) depending on
-event timing: runs 4–5 showed a flat row slot where runs 1–3 showed the
-expanded Current take with its tags. Before clicking a tag row: capture, then
-pixel-scan the selector column — head selection border = `#4a9cc9` horizontal
-lines; a tag row exists only if bright glyphs sit in the slot below the head.
-If there is no row, no click can land: use `POST /api/fleet/load-tag {tagId}`
-(the same endpoint the row calls) and report the fallback. Candidate app fix:
-always expand the CURRENT take, or expand on `take-state` arrival.
+The recording take is CURRENT and expanded while it rolls — over an operator
+selection or a prior collapse (an active recording is never silently hidden).
+Once settled, selection (or the newest take) carries CURRENT and an operator
+collapse is respected. History: before this fix a just-rolled take could
+render collapsed and unbadged while a stale selection existed (cua runs 4–5);
+the pixel-scan fallback that worked around it is no longer needed.
 
-When a row exists: the whole row loads (the label and × stop propagation);
-the absTc text is safe to click. Never click the head — it toggles expansion.
+Clicking a tag row loads the whole row (the label and × stop propagation);
+the absTc text is safe to click. The head click makes that take current and
+expands it; the arrow toggles expansion. A take with no tags shows a
+"no tags yet" row — there is no tag row to click; use
+`POST /api/fleet/load-tag {tagId}` (the same endpoint the rows call).
 
 ## Cosmetic / unverified
 

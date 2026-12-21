@@ -160,6 +160,11 @@ function deckKey(deck) {
 // Current take for PLAY / shuttle range / review tagging (R-26: the click
 // selects; with no selection the newest recording is current by default).
 function currentTake() {
+  // The recording take is current while it rolls (plan §4.4): its head
+  // carries CURRENT and stays expanded regardless of selection or a prior
+  // collapse — an active recording is never hidden behind a stale pick.
+  const rec = takes.find((t) => t.status === 'recording');
+  if (rec) return rec;
   if (currentTakeName) {
     const t = takes.find((x) => x.takeName === currentTakeName);
     if (t) return t;
@@ -553,7 +558,9 @@ function renderTree() {
   // Current/recording file is expanded by default (plan §4.4): auto-expand
   // when the current selection moves (a new take rolls), unless the operator
   // explicitly collapsed this node.
-  if (cur && !expanded.has(cur.takeName) && !userCollapsed.has(cur.takeName)) {
+  // A recording take overrides an operator collapse; any other collapse is
+  // respected (the operator's pick stands until they change it).
+  if (cur && !expanded.has(cur.takeName) && (cur.status === 'recording' || !userCollapsed.has(cur.takeName))) {
     expanded.add(cur.takeName);
   }
   for (const node of nodes) {
