@@ -403,6 +403,12 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       if (clipsRoute && req.method === 'GET') {
         return sendJson(res, 200, await orchestrator.readClipsFor(decodeURIComponent(clipsRoute[1])));
       }
+      // Debugging surface: one deck session's connect/reconnect record —
+      // connect count, last error, reconnect backoffs, socket uptime.
+      const sessionRoute = /^\/api\/decks\/([^/]+)\/session$/.exec(pathname);
+      if (sessionRoute && req.method === 'GET') {
+        return sendJson(res, 200, orchestrator.sessionDiagnostics(decodeURIComponent(sessionRoute[1])));
+      }
       // Debugging surface: the TC monitor's sample ring — the lockstep
       // verdicts and per-deck health/tc readings the gate consumed, so
       // full-vs-steady mode and spread decisions are inspectable post-hoc.

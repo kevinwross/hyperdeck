@@ -635,6 +635,13 @@ export class FleetOrchestrator extends EventEmitter {
     };
   }
 
+  /** Debugging surface (task-9): one deck session's connect/reconnect record. */
+  sessionDiagnostics(uniqueId) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    return session.diagnostics();
+  }
+
   /**
    * Participants of a fleet command: every deck except solo ones (R-28).
    * Auto-fleet rejoin runs at each synchronizing action's call site

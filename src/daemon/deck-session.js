@@ -115,6 +115,19 @@ export class DeckSession extends EventEmitter {
     this._reconnectTimer = null;
     this._reconnectAttempt = 0;
     this._slotTimer = null;
+    // Session diagnostics (task-9): the reconnect record a flapping network
+    // leaves behind — connect count, attempts, last error, scheduled
+    // reconnects, and the current socket's uptime — inspectable after the
+    // fact via GET /api/decks/:id/session.
+    this._diag = {
+      connectCount: 0,
+      attempts: 0,
+      lastError: null, // {message, ts, phase}
+      reconnects: [],  // {at, backoffMs}, newest last, bounded to 20
+      connectedSinceMs: null,
+      closedAtMs: null,
+      lastReconnectMs: null, // most recent down→up gap
+    };
   }
 
   snapshot() {
@@ -167,19 +180,38 @@ export class DeckSession extends EventEmitter {
       await this._connectEth();
       this._reconnectAttempt = 0;
       await this.resync();
+      const now = Date.now();
+      this._diag.connectCount += 1;
+      this._diag.attempts += 1;
+      if (this._diag.closedAtMs !== null) {
+        this._diag.lastReconnectMs = now - this._diag.closedAtMs;
+        this._diag.closedAtMs = null;
+      }
+      this._diag.connectedSinceMs = now;
       this.state.connected = true;
       this.state.status = 'IDLE';
       this._emitState();
       this.startSlotPoller();
       this.emit('ready');
     } catch (e) {
+      this._recordError(e, 'connect');
       this._scheduleReconnect();
       throw e;
     }
   }
 
+  /** Record the newest error with its phase; never swallowed, never silent. */
+  _recordError(e, phase) {
+    this._diag.lastError = {
+      message: e?.message ?? String(e),
+      ts: new Date().toISOString(),
+      phase,
+    };
+  }
+
   _connectEth() {
     return new Promise((resolve, reject) => {
+      this._diag.attempts += 1;
       const socket = net.connect({ host: this.host, port: this.ethPort });
       socket.setNoDelay(true);
       let settled = false;
@@ -232,6 +264,8 @@ export class DeckSession extends EventEmitter {
       this._socket = null;
       this.state.connected = false;
       this.state.status = 'OFFLINE';
+      this._diag.closedAtMs = Date.now();
+      this._recordError(why, 'socket');
       this._emitState();
       this.emit('disconnected', why);
       this._scheduleReconnect();
@@ -244,6 +278,8 @@ export class DeckSession extends EventEmitter {
     if (this._closing || this._reconnectTimer) return;
     const delay = Math.min(500 * 2 ** this._reconnectAttempt, RECONNECT_MAX_DELAY_MS);
     this._reconnectAttempt += 1;
+    this._diag.reconnects.push({ at: new Date().toISOString(), backoffMs: delay });
+    if (this._diag.reconnects.length > 20) this._diag.reconnects.splice(0, this._diag.reconnects.length - 20);
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this.state.status = 'CONNECTING';
@@ -743,6 +779,32 @@ export class DeckSession extends EventEmitter {
       await sleep(VERIFY_POLL_MS);
     }
     return { stopped: false };
+  }
+
+  /**
+   * Session diagnostics (task-9): connect history, the last error with its
+   * phase, scheduled reconnects with backoff, and the current socket's
+   * uptime — the record a flapping network leaves behind.
+   */
+  diagnostics() {
+    const now = Date.now();
+    const d = this._diag;
+    return {
+      uniqueId: this.state.uniqueId ?? this.uniqueId,
+      status: this.state.status,
+      connected: this.state.connected,
+      connectCount: d.connectCount,
+      attempts: d.attempts,
+      connectedSince: d.connectedSinceMs !== null ? new Date(d.connectedSinceMs).toISOString() : null,
+      uptimeSec: d.connectedSinceMs !== null && this.state.connected
+        ? Math.round((now - d.connectedSinceMs) / 100) / 10
+        : null,
+      downSince: d.closedAtMs !== null ? new Date(d.closedAtMs).toISOString() : null,
+      lastReconnectSec: d.lastReconnectMs !== null ? d.lastReconnectMs / 1000 : null,
+      lastError: d.lastError,
+      reconnects: d.reconnects.slice(),
+      mediaPlane: this.state.media?.source ?? null,
+    };
   }
 
   /** Close this session permanently (no reconnect). */

@@ -145,3 +145,28 @@ test('session survives a socket drop: reconnect → resync with fresh state', as
   await waitFor(() => session.state.timecode && session.state.timecode !== tcBefore, { timeout: 5000 });
   assert.equal(session.state.uniqueId, deck.uniqueId, 'resync must re-read device info');
 });
+
+test('session diagnostics record the drop: counts, error, reconnects, plane (task-9)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const session = makeSession(deck);
+  t.after(() => session.close());
+  await session.connect();
+
+  const before = session.diagnostics();
+  assert.equal(before.connectCount, 1);
+  assert.equal(before.mediaPlane, 'rest', 'the storage plane source is reported');
+  assert.ok(before.uptimeSec !== null);
+
+  deck.dropEthernet();
+  await waitFor(() => session.state.connected === false, { timeout: 5000 });
+  await waitFor(() => session.state.connected === true, { timeout: 10000 });
+
+  const after = session.diagnostics();
+  assert.ok(after.connectCount >= 2, 'the reconnect counted as a connect');
+  assert.ok(after.reconnects.length >= 1, 'the scheduled reconnect is recorded');
+  assert.ok(after.lastError, 'the drop left a last error');
+  assert.ok(after.lastReconnectSec !== null && after.lastReconnectSec >= 0, 'the down→up gap is measured');
+  assert.equal(after.downSince, null, 'a live socket reports no down-since');
+});

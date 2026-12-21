@@ -253,3 +253,30 @@ test('GET /api/monitor returns the sample ring and current snapshot (task-8)', a
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error, /limit/);
 });
+
+test('GET /api/decks/:id/session returns the connect record; unknown deck refuses (task-9)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const ok = await (await fetch(`${base}/api/decks/${encodeURIComponent(roster[0].uniqueId)}/session`)).json();
+  assert.equal(ok.uniqueId, roster[0].uniqueId);
+  assert.equal(ok.connected, true);
+  assert.ok(ok.connectCount >= 1);
+  assert.ok(Array.isArray(ok.reconnects));
+
+  const missing = await fetch(`${base}/api/decks/no-such-deck/session`);
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /unknown deck/);
+});
