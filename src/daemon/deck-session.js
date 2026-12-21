@@ -72,6 +72,11 @@ export function parseSlotInfo(text) {
   return out;
 }
 
+/** Read-only probe whitelist (task-13): the only commands the debugging
+ *  surface may pass through a live session — a probe route must never be
+ *  able to mutate a deck. Everything else refuses at the boundary. */
+const PROBE_COMMANDS = Object.freeze(['transport info', 'slot info', 'configuration', 'display timecode']);
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class DeckSession extends EventEmitter {
@@ -153,6 +158,32 @@ export class DeckSession extends EventEmitter {
    */
   async getConfiguration() {
     return this._checkedFields(await this.send('configuration', { quietMs: 200 }));
+  }
+
+  /**
+   * Read-only probe (task-13): one whitelisted command through this
+   * session's own planes (Ethernet line protocol for the first three, the
+   * REST display plane for the timecode) — so bench questions answer
+   * without a second socket or pausing the daemon. Non-whitelisted
+   * commands refuse loudly at the boundary.
+   * @param {string} command one of PROBE_COMMANDS
+   */
+  async probe(command) {
+    if (!PROBE_COMMANDS.includes(command)) {
+      throw new Error(`probe command not whitelisted: ${JSON.stringify(command)} (allowed: ${PROBE_COMMANDS.join(', ')})`);
+    }
+    switch (command) {
+      case 'configuration':
+        return this.getConfiguration();
+      case 'display timecode':
+        return this.getTimecode();
+      case 'transport info':
+        return this._checkedFields(await this.send('transport info', { quietMs: 200 }));
+      case 'slot info':
+        return parseSlotInfo(await this.send('slot info', { quietMs: 200 }));
+      default:
+        throw new Error(`probe command not whitelisted: ${JSON.stringify(command)}`);
+    }
   }
 
   /**

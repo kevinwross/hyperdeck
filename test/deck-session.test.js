@@ -170,3 +170,23 @@ test('session diagnostics record the drop: counts, error, reconnects, plane (tas
   assert.ok(after.lastReconnectSec !== null && after.lastReconnectSec >= 0, 'the down→up gap is measured');
   assert.equal(after.downSince, null, 'a live socket reports no down-since');
 });
+
+test('probe passes whitelisted read-only commands through and refuses the rest (task-13)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const session = makeSession(fleet.decks[0]);
+  t.after(() => session.close());
+  await session.connect();
+
+  const trans = await session.probe('transport info');
+  assert.ok(trans && typeof trans === 'object', 'transport info fields come back');
+  const cfg = await session.probe('configuration');
+  assert.ok('timecode input' in cfg, 'configuration fields come back');
+  const slots = await session.probe('slot info');
+  assert.ok(Array.isArray(slots), 'slot info parses to records');
+  const tc = await session.probe('display timecode');
+  assert.ok(tc && typeof tc.display === 'string', 'the REST display plane answers');
+
+  await assert.rejects(session.probe('record: clip: nope'), /not whitelisted/);
+  await assert.rejects(session.probe(''), /not whitelisted/);
+});

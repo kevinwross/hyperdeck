@@ -273,7 +273,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       // unconditional; /control is the D-13-gated transport (legal only
       // when solo — the orchestrator refuses otherwise, loudly).
       if (req.method === 'POST' && pathname.startsWith('/api/decks/')) {
-        const m = pathname.match(/^\/api\/decks\/([^/]+)\/(solo|autoFleet|control)$/);
+        const m = pathname.match(/^\/api\/decks\/([^/]+)\/(solo|autoFleet|control|probe)$/);
         if (m) {
           const uniqueId = decodeURIComponent(m[1]);
           const body = await readJsonBody(req);
@@ -284,6 +284,12 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           if (m[2] === 'autoFleet') {
             if (typeof body?.autoFleet !== 'boolean') throw new Error('autoFleet (boolean) required');
             return sendJson(res, 200, orchestrator.setAutoFleet(uniqueId, body.autoFleet));
+          }
+          if (m[2] === 'probe') {
+            // Debugging surface (task-13): whitelisted read-only probe
+            // through the deck's own session.
+            if (typeof body?.command !== 'string') throw new Error('command (string) required');
+            return sendJson(res, 200, await orchestrator.probeDeck(uniqueId, body.command));
           }
           const { action, ...rest } = body ?? {};
           return sendJson(res, 200, await orchestrator.deckControl(uniqueId, action, rest));

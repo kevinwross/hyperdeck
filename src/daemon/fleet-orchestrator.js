@@ -642,6 +642,14 @@ export class FleetOrchestrator extends EventEmitter {
     return session.diagnostics();
   }
 
+  /** Debugging surface (task-13): one whitelisted read-only probe through
+   *  the deck's own session — the single-writer socket discipline stays. */
+  async probeDeck(uniqueId, command) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    return session.probe(command);
+  }
+
   /**
    * Seek dry-run (task-12): per-deck timeline landing for a TC WITHOUT
    * issuing goto/play — the map each deck would build, the timeline frame

@@ -320,3 +320,39 @@ test('GET /api/ws-replay returns the recent WS push ring (task-11)', async (t) =
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error, /n must be/);
 });
+
+test('POST /api/decks/:id/probe passes whitelisted commands and refuses the rest (task-13)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const post = (p, body) => fetch(`${base}${p}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}),
+  });
+
+  const ok = await post(`/api/decks/${encodeURIComponent(roster[0].uniqueId)}/probe`, { command: 'transport info' });
+  assert.equal(ok.status, 200);
+  assert.ok(await ok.json());
+
+  const denied = await post(`/api/decks/${encodeURIComponent(roster[0].uniqueId)}/probe`, { command: 'record: clip: x' });
+  assert.equal(denied.status, 400);
+  assert.match((await denied.json()).error, /not whitelisted/);
+
+  const noCmd = await post(`/api/decks/${encodeURIComponent(roster[0].uniqueId)}/probe`, {});
+  assert.equal(noCmd.status, 400);
+  assert.match((await noCmd.json()).error, /command/);
+
+  const unknown = await post('/api/decks/no-such-deck/probe', { command: 'transport info' });
+  assert.equal(unknown.status, 400);
+  assert.match((await unknown.json()).error, /unknown deck/);
+});
