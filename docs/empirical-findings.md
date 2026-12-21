@@ -417,6 +417,25 @@ Read-only probes against .153 (master) before wiring the prototype UI's deck tel
 
 ---
 
+## 18. Post-hoc clip absence on degraded takes — 2026-12-21
+
+`verify-preview` over the three degraded takes shows commanded clips no
+longer present in the decks' clip enumeration: `_1_7` missing on 153+227,
+`_1_8` missing on 151+238, `_1_14` missing on 153. Per-disk workingset
+counts rule out the inactive-disk explanation (153/227/238 are single-disk;
+151's second disk holds 0 clips). The clips are genuinely absent from the
+decks — the roll never completed on those decks, or the files were removed
+after the fact; the cause is not determinable from the daemon side.
+
+Consequences: re-verify cannot repair these takes (the footage is not
+there), and a stamped override would fabricate footage nobody verified, so
+the records correctly remain degraded. The stamps tool stays the remedy for
+mis-stamped footage that does exist.
+
+Latent gap: clip enumeration presents one view per deck; on a multi-disk
+deck with clips on an inactive disk, verify would report "not found" while
+the footage exists. Untested on hardware (151's inactive disk is empty).
+
 ## Repro
 
 ```
