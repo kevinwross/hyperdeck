@@ -906,21 +906,24 @@ export class FleetOrchestrator extends EventEmitter {
       overrideGates = false,
       perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS,
       fullGateGapMs = FULL_GATE_GAP_MS,
+      dryRun = false,
     } = opts || {};
     if (!event) throw new Error('recordAll requires an event name — set settings.eventName/eventId (Fleet Control card or SET modal)');
     if (this.fleetMode === 'RECORDING') throw new Error('fleet is already RECORDING');
     if (!this.takeManager) {
       throw new Error('recordAll requires an eventStore+eventId (persistence is not optional, R-43)');
     }
-    await this._rejoinAutoFleet('record'); // R-29: record-start synchronizes
+    // dryRun: read-only gate probe — no rejoin, no take, no deck command.
+    if (!dryRun) await this._rejoinAutoFleet('record'); // R-29: record-start synchronizes
     const participants = this._participants();
     if (participants.length === 0) throw new Error('no decks in roster');
 
     const gate = await this.runPreTakeGate({ participants, coldStart, override: overrideGates, fullGateGapMs });
     // Audit trail: every gate run persists its verdict — aborts included,
     // because "why did REC refuse" is the question the event answers after
-    // the fact, when no listener was connected.
-    await this._auditDecision('gate-verdict', {
+    // the fact, when no listener was connected. Probes are deliberate and
+    // answered synchronously, so they stay out of the decision log.
+    if (!dryRun) await this._auditDecision('gate-verdict', {
       verdict: gate.verdict,
       mode: gate.mode ?? null,
       reason: gate.reason ?? null,
@@ -928,6 +931,25 @@ export class FleetOrchestrator extends EventEmitter {
       degraded: gate.degraded ?? false,
       context: { event, round, match, take },
     });
+    if (dryRun) {
+      // Per-deck tiers (D-1): master vs slave vs spread, straight from the
+      // gate — the probe answers "would REC roll, and which deck is bad"
+      // without the hazard of a live POST recording when the gate passes.
+      const masterUid = this.tcMasterDeckId;
+      return {
+        dryRun: true,
+        ok: gate.verdict === 'proceed',
+        gate,
+        tiers: {
+          master: masterUid ?? null,
+          masterBad: masterUid ? gate.badDecks.includes(masterUid) : false,
+          slaveBad: gate.badDecks.filter((u) => u !== masterUid),
+          spreadBad: gate.spreadSec !== null && gate.spreadSec > this.monitor.toleranceSec,
+        },
+        take: null,
+        results: [],
+      };
+    }
     if (gate.verdict !== 'proceed') {
       this.emit('fleet-event', { type: 'gate-abort', gate });
       return { ok: false, gate, take: null, results: [] };

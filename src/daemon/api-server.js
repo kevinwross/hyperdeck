@@ -328,6 +328,10 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       // duration, ts for every recent request, so "did my click arrive and
       // what did it cost" answers without external tracing.
       if (pathname === '/api/audit') return sendJson(res, 200, { count: requestRing.length, requests: requestRing.slice() });
+      // Debugging surface: read-only gate probe — the pre-take gate verdict
+      // and per-deck tiers without issuing record (a live POST would roll
+      // whenever the gate passes).
+      if (pathname === '/api/gate-probe') return sendJson(res, 200, await orchestrator.recordAll({ dryRun: true }));
       if (pathname === '/api/fms') {
         // FMS state read (M5.5 Fleet Control card): arm flag + rolling take.
         if (!orchestrator.fmsAdapter) throw new Error('FMS adapter is not configured (settings.fms)');

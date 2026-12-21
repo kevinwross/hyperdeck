@@ -172,6 +172,36 @@ test('decision events persist: gate verdict, load refusal, tag error (audit trai
   await orch.takeManager.settle();
 });
 
+test('dryRun gate probe: verdict and tiers without rolling (task-4)', async (t) => {
+  const { fleet, orch, uids } = await bootOrchestrator(t, { tcMasterDeckId: fakeUniqueId(0) });
+
+  // Healthy probe: proceed, no take, no take-numbering advance, no deck command.
+  const probe = await orch.recordAll({ event: 'ev', round: 'r', match: 7, take: 1, dryRun: true });
+  assert.equal(probe.dryRun, true);
+  assert.equal(probe.ok, true);
+  assert.equal(probe.gate.verdict, 'proceed');
+  assert.equal(probe.take, null);
+  assert.equal(orch.takeManager.takes.size, 0, 'a probe creates no take');
+  assert.equal(orch.matchState.take, 1, 'a probe does not advance take numbering');
+  assert.equal(orch.fleetMode, 'IDLE', 'a probe issues no deck command');
+
+  // Frozen master: the probe reports the abort a live POST would hit, with tiers.
+  fleet.decks[0].freezeTimecode();
+  await waitFor(() => {
+    const e = orch.monitor.snapshot().decks.find((d) => d.uniqueId === uids[0]);
+    return e && e.health === HEALTH.FROZEN;
+  });
+  const bad = await orch.recordAll({ event: 'ev', round: 'r', match: 7, take: 1, dryRun: true });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.gate.verdict, 'abort');
+  assert.match(bad.gate.reason, /master/i);
+  assert.equal(bad.tiers.masterBad, true);
+  assert.equal(bad.tiers.slaveBad.length, 0);
+  assert.equal(bad.tiers.spreadBad, false);
+  assert.equal(orch.takeManager.takes.size, 0, 'an aborted probe creates no take');
+  fleet.decks[0].unfreezeTimecode();
+});
+
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {
   const { fleet, orch, uids } = await bootOrchestrator(t);
 
