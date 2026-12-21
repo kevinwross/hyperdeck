@@ -22,6 +22,7 @@ import http from 'node:http';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { attachWebSocketServer } from '../shared/ws-server.js';
+import { NOOP_LOGGER } from './log.js';
 import { buildSelectorTree } from '../shared/selector-model.js';
 
 const MIME = {
@@ -101,7 +102,7 @@ function maskSettings(s) {
   return out;
 }
 
-export function createApiServer({ orchestrator, uiDir, sharedDir = null, settingsStore = null, host = '127.0.0.1', port = 0, daemonInfo = null }) {
+export function createApiServer({ orchestrator, uiDir, sharedDir = null, settingsStore = null, host = '127.0.0.1', port = 0, daemonInfo = null, logger = NOOP_LOGGER }) {
   if (!orchestrator) throw new Error('createApiServer requires an orchestrator');
   if (!uiDir) throw new Error('createApiServer requires uiDir');
   const uiRoot = path.resolve(uiDir);
@@ -595,6 +596,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
 
   const broadcast = (msg) => {
     pushWsRing(msg);
+    logger.debug('ws', String(msg.type ?? 'message'));
     for (const client of wsClients) client.send(msg);
   };
   const onDeckState = (deck) => broadcast({ type: 'deck-state', deck });

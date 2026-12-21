@@ -2,6 +2,9 @@
 // the CLI guard in index.js keeps a bare import side-effect-free.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const { parseFields } = await import('../src/daemon/deck-session.js');
 
@@ -38,4 +41,66 @@ test('parseFields reads key: value blocks and skips bare lines', () => {
   const out = parseFields('device info\nname: FAKE-0\nunique id: 02:00:00:10:00:00\n');
   assert.equal(out.name, 'FAKE-0');
   assert.equal(out['unique id'], '02:00:00:10:00:00');
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeout = 10000, interval = 50 } = {}) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > timeout) throw new Error('waitFor timed out');
+    await sleep(interval);
+  }
+}
+
+test('structured logger: levels filter, JSON shape, error stacks (task-20)', async () => {
+  const { createLogger, LEVELS } = await import('../src/daemon/log.js');
+  const lines = [];
+  const stream = { write: (s) => lines.push(s) };
+
+  const info = createLogger({ level: 'info', stream });
+  info.debug('gate', 'hidden at info');
+  assert.equal(lines.length, 0, 'debug is filtered at info');
+  info.info('gate', 'visible');
+  const rec = JSON.parse(lines[0]);
+  assert.equal(rec.level, 'info');
+  assert.equal(rec.category, 'gate');
+  assert.equal(rec.message, 'visible');
+  assert.ok(!Number.isNaN(Date.parse(rec.ts)), 'records carry a timestamp');
+
+  info.error('error', 'boom', { error: new Error('stacked') });
+  const errRec = JSON.parse(lines[1]);
+  assert.equal(errRec.level, 'error');
+  assert.match(errRec.error.stack, /Error: stacked/, 'error records carry the stack');
+
+  const debugLogger = createLogger({ level: 'debug', stream });
+  debugLogger.debug('ws', 'state');
+  assert.equal(JSON.parse(lines[2]).level, 'debug');
+
+  assert.throws(() => createLogger({ level: 'nope' }), /unknown log level/);
+  assert.equal(LEVELS.error, 0, 'levels order error first');
+});
+
+test('startDaemon logs boot and decision categories through the injected logger (task-20)', async (t) => {
+  const { startDaemon } = await import('../src/daemon/index.js');
+  const { createLogger } = await import('../src/daemon/log.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-log-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const lines = [];
+  const logger = createLogger({ level: 'debug', stream: { write: (s) => lines.push(s) } });
+  const daemon = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 2, dataDir: dir, logger });
+  t.after(() => daemon.stop());
+
+  const boot = lines.map((l) => JSON.parse(l)).find((r) => r.category === 'boot' && /listening/.test(r.message));
+  assert.ok(boot, 'the boot banner is logged structured');
+  assert.equal(boot.decks, 2);
+
+  await waitFor(() => daemon.orchestrator.monitor.isFresh(2000));
+  await daemon.orchestrator.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  const gateRec = lines.map((l) => JSON.parse(l)).find((r) => r.category === 'gate' && r.message === 'record-all');
+  assert.ok(gateRec, 'the record decision lands in the gate category');
+  await daemon.orchestrator.stopAll({ verifyDelayMs: 50 });
+  await daemon.orchestrator.takeManager.settle();
 });

@@ -200,6 +200,7 @@ hyperdeck/
       event-store.js         persistence + recovery
       fms-adapter.js         + fms-mock.js
       api-server.js          HTTP + WS, single-writer, auth
+      log.js                 structured JSON logging (levels + categories)
       audit-log.js
       state-machines.js      per-deck + fleet modes + legality
       naming.js              take name + mac4 suffix/strip

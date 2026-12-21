@@ -11,6 +11,7 @@ import { execSync } from 'node:child_process';
 import os from 'node:os';
 import { startFakeFleet } from '../../tools/fake-deck-server.js';
 import { readFixture } from '../../tools/fixture.js';
+import { createLogger, LEVELS } from './log.js';
 import { FleetOrchestrator } from './fleet-orchestrator.js';
 import { FmsAdapter } from './fms-adapter.js';
 import { createApiServer } from './api-server.js';
@@ -45,12 +46,18 @@ function readGitSha() {
  *   fixture.js) — its events replay into the ephemeral store, its settings
  *   seed the profile, its faults seed the fake fleet: field states reproduce
  *   in tests and sim instead of being re-created on the bench.
+ *   logLevel (task-20): 'error'|'warn'|'info'|'debug' (default info); logger:
+ *   an injected logger (tests) — otherwise one is created from logLevel.
  * @returns {Promise<{api: object, orchestrator: FleetOrchestrator,
  *   fakeFleet: object|null, settingsStore: SettingsStore, eventStore: EventStore,
  *   stop: () => Promise<void>}>}
  */
 export async function startDaemon(opts = {}) {
   const mode = opts.mode === 'armed' ? 'armed' : 'simulate';
+  if (opts.logLevel !== undefined && !Object.hasOwn(LEVELS, opts.logLevel)) {
+    throw new Error(`unknown log level "${opts.logLevel}" (known: ${Object.keys(LEVELS).join(', ')})`);
+  }
+  const log = opts.logger ?? createLogger({ level: opts.logLevel ?? 'info' });
   if (opts.fixture && mode !== 'simulate') {
     throw new Error('fixtures load in simulate mode only (armed reads the live settings and event store)');
   }
@@ -153,11 +160,52 @@ export async function startDaemon(opts = {}) {
   const api = createApiServer({
     orchestrator, uiDir: UI_DIR, settingsStore, host, port: apiPort,
     daemonInfo: { version: readGitSha(), startedAt: new Date().toISOString() },
+    logger: log,
   });
   const addr = await api.listen();
   const connectResults = await orchestrator.start();
 
+  // Structured decision log (task-20): fleet events map to categories so a
+  // reader can filter gate/verify/tag traffic without grep archaeology.
+  const EVENT_CATEGORY = {
+    'gate-abort': 'gate', 'record-all': 'gate',
+    'seek': 'seek',
+    'take-state': 'verify', 'playback-ended': 'verify', 'still-recording': 'verify',
+    'tag-captured': 'tag', 'tag-duplicate': 'tag', 'tag-loaded': 'tag',
+    'audit-error': 'error', 'monitor-error': 'error',
+  };
+  const onFleetEvent = (e) => {
+    const category = EVENT_CATEGORY[e.type] ?? 'gate';
+    log.info(category, e.type, e);
+  };
+  const onMonitorError = (e) => log.error('error', `tc monitor: ${e.message}`, { error: e });
+  orchestrator.on('fleet-event', onFleetEvent);
+  orchestrator.on('monitor-error', onMonitorError);
+  // Log then exit: the handlers record the crash with its stack but preserve
+  // crash semantics — a daemon that swallows exceptions limps on unknown.
+  const onUncaught = (e) => {
+    log.error('error', `uncaught exception: ${e.message}`, { error: e });
+    process.exit(1);
+  };
+  const onRejection = (e) => {
+    log.error('error', `unhandled rejection: ${e?.message ?? String(e)}`, { error: e });
+    process.exit(1);
+  };
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
+  log.info('boot', `daemon [${mode}] listening on http://${addr.host}:${addr.port}`, {
+    decks: connectResults.length,
+    connected: connectResults.filter((r) => r.ok).length,
+    faults: Boolean(opts.faults || fixture?.faults),
+    fixture: Boolean(opts.fixture),
+  });
+
   const stop = async () => {
+    orchestrator.off('fleet-event', onFleetEvent);
+    orchestrator.off('monitor-error', onMonitorError);
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
+    log.info('boot', 'shutting down');
     await api.close();
     await orchestrator.stop();
     await orchestrator.tagManager?.settle().catch(() => {});
@@ -188,6 +236,7 @@ if (isMain) {
       dataDir: arg('data-dir'),
       faults: arg('faults') ? JSON.parse(arg('faults')) : undefined,
       fixture: arg('fixture'),
+      logLevel: arg('log-level'),
     });
     console.log(`hyperdeck daemon [${mode}] listening on http://${daemon.addr.host}:${daemon.addr.port}`);
     for (const r of daemon.connectResults) {
