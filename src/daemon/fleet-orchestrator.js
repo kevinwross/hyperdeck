@@ -65,11 +65,15 @@ export class FleetOrchestrator extends EventEmitter {
     this.monitor.on('error', (e) => this.emit('monitor-error', e));
     this.takeManager = null;
     this.tagManager = null;
+    this.eventStore = null; // audit-trail appends (decision events), task-2
+    this.eventId = null;
     // Fire-and-forget tag backfills (event-store writes): tracked so stop()
     // settles them before teardown — a dangling append races cleanup.
     this._backfills = new Set();
     if (eventStore) {
       if (!eventId) throw new Error('eventStore requires an eventId');
+      this.eventStore = eventStore;
+      this.eventId = eventId;
       this.takeManager = new TakeManager({
         eventStore,
         eventId,
@@ -90,7 +94,10 @@ export class FleetOrchestrator extends EventEmitter {
         if (!take.startTc || !this.tagManager) return;
         const fps = take.decks.find((d) => d.fps)?.fps ?? 60;
         const p = this.tagManager.backfillTakeStart(take.takeName, take.startTc, fps)
-          .catch((e) => this.emit('tag-error', { takeName: take.takeName, error: e.message }))
+          .catch((e) => {
+            this.emit('tag-error', { takeName: take.takeName, error: e.message });
+            this._auditDecision('tag-error', { takeName: take.takeName, error: e.message, phase: 'backfill' });
+          })
           .finally(() => this._backfills.delete(p));
         this._backfills.add(p);
       });
@@ -358,6 +365,22 @@ export class FleetOrchestrator extends EventEmitter {
   // ---- Tags (M4, T4.1/T4.2: capture + gated load-ready) ----
 
   /**
+   * Audit-trail decision event (debugging surface): persists what the fleet
+   * decided and why, so "why did that refuse" survives the WS-only event
+   * channel. Best effort by design — an audit append that fails must not
+   * break the operation it records, so the failure is named and routed to
+   * the fleet-event channel instead of being swallowed.
+   */
+  async _auditDecision(type, payload) {
+    if (!this.eventStore) return;
+    try {
+      await this.eventStore.append(this.eventId, type, payload);
+    } catch (e) {
+      this.emit('fleet-event', { type: 'audit-error', auditType: type, error: e.message });
+    }
+  }
+
+  /**
    * Capture a tag on the current take (preset button or explicit label).
    * The anchor TC is the TC master's current `display` TC at press time;
    * during a recording that is the live chain TC (source `live`, offsets
@@ -370,7 +393,18 @@ export class FleetOrchestrator extends EventEmitter {
    *   unless an explicit label is given). takeName: review-tag a specific
    *   take; default = the active take.
    */
-  async captureTag({ presetIndex = null, label = null, takeName = null } = {}) {
+  /** Public capture with the audit trail: every refusal persists a tag-error
+   *  decision event before it propagates. */
+  async captureTag(opts) {
+    try {
+      return await this._captureTag(opts);
+    } catch (e) {
+      await this._auditDecision('tag-error', { error: e.message, takeName: opts?.takeName ?? null, phase: 'capture' });
+      throw e;
+    }
+  }
+
+  async _captureTag({ presetIndex = null, label = null, takeName = null } = {}) {
     if (!this.tagManager) throw new Error('captureTag requires an eventStore+eventId (R-43)');
     let take;
     if (takeName) {
@@ -455,7 +489,18 @@ export class FleetOrchestrator extends EventEmitter {
    * this never auto-plays.
    * @returns {Promise<{seeked: boolean, targetTc?: string, loaded?: object, reason?: string}>}
    */
+  /** Public load-ready with the audit trail: busy refusals and throws both
+   *  persist a load-refusal decision event. */
   async loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+    try {
+      return await this._loadTag(tagId, { perDeckTimeoutMs });
+    } catch (e) {
+      await this._auditDecision('load-refusal', { tagId, reason: e.message, phase: 'throw' });
+      throw e;
+    }
+  }
+
+  async _loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
     if (!this.tagManager) throw new Error('loadTag requires an eventStore+eventId');
     const tag = this.tagManager.get(tagId);
     if (!tag) throw new Error(`unknown tag: ${tagId}`);
@@ -464,7 +509,9 @@ export class FleetOrchestrator extends EventEmitter {
     if (!take) throw new Error(`take not loaded (startup recovery is M6/T6.1): ${tag.takeId}`);
     // D-21: inert during rec/play (mark-ready only — the UI surfaces the reason).
     if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
-      return { seeked: false, reason: `fleet is ${this.fleetMode}; tag click does not seek (D-21)`, tagId };
+      const reason = `fleet is ${this.fleetMode}; tag click does not seek (D-21)`;
+      await this._auditDecision('load-refusal', { tagId, reason, phase: 'busy' });
+      return { seeked: false, reason, tagId };
     }
     if (!take.startTc) {
       throw new Error(`take ${take.takeName} is not verified yet (no start TC) — load after verify settles`);
@@ -870,6 +917,17 @@ export class FleetOrchestrator extends EventEmitter {
     if (participants.length === 0) throw new Error('no decks in roster');
 
     const gate = await this.runPreTakeGate({ participants, coldStart, override: overrideGates, fullGateGapMs });
+    // Audit trail: every gate run persists its verdict — aborts included,
+    // because "why did REC refuse" is the question the event answers after
+    // the fact, when no listener was connected.
+    await this._auditDecision('gate-verdict', {
+      verdict: gate.verdict,
+      mode: gate.mode ?? null,
+      reason: gate.reason ?? null,
+      badDecks: gate.badDecks ?? [],
+      degraded: gate.degraded ?? false,
+      context: { event, round, match, take },
+    });
     if (gate.verdict !== 'proceed') {
       this.emit('fleet-event', { type: 'gate-abort', gate });
       return { ok: false, gate, take: null, results: [] };

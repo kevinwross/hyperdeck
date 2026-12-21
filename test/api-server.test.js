@@ -113,3 +113,34 @@ test('WS pushes a full state snapshot at 1 Hz with no deck events (field round 7
   await waitFor(() => states.length >= 3, { timeout: 6000 });
   assert.equal(states[states.length - 1].state.decks.length, 2);
 });
+
+test('GET /api/audit returns the bounded request ring with method, path, status, duration', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  await fetch(`${base}/api/state`);
+  await fetch(`${base}/api/decks`);
+  const audit = await (await fetch(`${base}/api/audit`)).json();
+  assert.ok(Array.isArray(audit.requests), 'audit returns a request ring');
+  assert.equal(audit.count, audit.requests.length);
+  const paths = audit.requests.map((r) => r.path);
+  assert.ok(paths.includes('/api/state'), 'prior reads are in the ring');
+  assert.ok(paths.includes('/api/decks'));
+  const entry = audit.requests.find((r) => r.path === '/api/state');
+  assert.equal(entry.method, 'GET');
+  assert.equal(entry.status, 200);
+  assert.ok(entry.durationMs >= 0);
+  assert.ok(!Number.isNaN(Date.parse(entry.ts)), 'ts is ISO');
+});

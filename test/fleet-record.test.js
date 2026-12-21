@@ -82,7 +82,7 @@ test('recordAll → stopAll happy path: gate, roll confirmation, take verified, 
   // tag-updated/tag-backfill: verify settles startTc and the backfill fills
   // the Start offset (deterministic once both managers are settled).
   assert.deepEqual(events.map((e) => e.type), [
-    'take-created', 'take-disk', 'tag-added', 'take-stopped', 'take-verified', 'tag-updated', 'tag-backfill',
+    'gate-verdict', 'take-created', 'take-disk', 'tag-added', 'take-stopped', 'take-verified', 'tag-updated', 'tag-backfill',
   ]);
 });
 
@@ -141,6 +141,35 @@ test('recordAll opens every take with an automatic Start tag; verify backfills i
 
   const events = await eventStore.readAll('test-event');
   assert.ok(events.some((e) => e.type === 'tag-added'));
+});
+
+test('decision events persist: gate verdict, load refusal, tag error (audit trail)', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  assert.equal(rec.ok, true);
+
+  // Busy refusal (D-21): load while RECORDING refuses and persists why.
+  const tags = await orch.tagManager.list({ match: 1 });
+  const refused = await orch.loadTag(tags[0].id);
+  assert.equal(refused.seeked, false);
+
+  // Capture refusal: a FINALIZING take refuses tags and persists why.
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  take.status = TAKE_STATUS.FINALIZING;
+  await assert.rejects(orch.captureTag({ label: 'x' }), /FINALIZING/);
+  take.status = TAKE_STATUS.RECORDING;
+
+  const events = await eventStore.readAll('test-event');
+  const gate = events.find((e) => e.type === 'gate-verdict');
+  assert.equal(gate.payload.verdict, 'proceed');
+  assert.equal(gate.payload.mode, 'freshness');
+  const refusal = events.find((e) => e.type === 'load-refusal');
+  assert.match(refusal.payload.reason, /RECORDING/);
+  const tagErr = events.find((e) => e.type === 'tag-error');
+  assert.match(tagErr.payload.error, /FINALIZING/);
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
 });
 
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {

@@ -70,6 +70,10 @@ const FMS_FIELDS = {
 /** Keys whose change needs a daemon restart to take effect (roster/master). */
 const RESTART_KEYS = ['decks', 'eventId', 'tcMasterDeckId', 'fileListReferenceDeckId'];
 
+/** Bounded ring of recent HTTP requests (debugging surface): one hook on
+ *  res 'finish' covers every response path (JSON, static, errors). */
+const REQUEST_RING_MAX = 500;
+
 function validateSettingsPatch(patch) {
   for (const [k, v] of Object.entries(patch)) {
     const check = SETTINGS_FIELDS[k];
@@ -99,6 +103,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   const uiRoot = path.resolve(uiDir);
   const sharedRoot = path.resolve(sharedDir || path.resolve(uiDir, '..', 'shared'));
   const wsClients = new Set();
+  const requestRing = [];
 
   // Process-level facts about THIS daemon instance, merged into every state
   // assembly (HTTP /api/state and the WS pushes share one assembler): the
@@ -198,6 +203,16 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       res.end('bad request');
       return;
     }
+    const startedAt = Date.now();
+    res.on('finish', () => {
+      requestRing.push({
+        method: req.method, path: pathname, status: res.statusCode,
+        durationMs: Date.now() - startedAt, ts: new Date(startedAt).toISOString(),
+      });
+      if (requestRing.length > REQUEST_RING_MAX) {
+        requestRing.splice(0, requestRing.length - REQUEST_RING_MAX);
+      }
+    });
     try {
       // Tag capture (T4.1/R-19): presetIndex or explicit label on the active
       // (or named) take. Gating lives in the orchestrator (FINALIZING refuses).
@@ -308,6 +323,10 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         return;
       }
       if (pathname === '/api/state') return sendJson(res, 200, stateSnapshot());
+      // Debugging surface: the bounded request ring — method, path, status,
+      // duration, ts for every recent request, so "did my click arrive and
+      // what did it cost" answers without external tracing.
+      if (pathname === '/api/audit') return sendJson(res, 200, { count: requestRing.length, requests: requestRing.slice() });
       if (pathname === '/api/fms') {
         // FMS state read (M5.5 Fleet Control card): arm flag + rolling take.
         if (!orchestrator.fmsAdapter) throw new Error('FMS adapter is not configured (settings.fms)');
