@@ -30,6 +30,8 @@ const STEADY_FRESHNESS_MS = 2000;
 const FULL_GATE_GAP_MS = 4000;
 /** Per-deck transport actions legal only on a solo deck (D-13, T5.2). */
 const DECK_CONTROL_ACTIONS = ['record', 'stop', 'play', 'jog', 'seek'];
+/** Label of the automatic tag every fleet recording opens with (clip-selector convenience). */
+const START_TAG_LABEL = 'Start';
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -414,6 +416,34 @@ export class FleetOrchestrator extends EventEmitter {
     });
     this.emit('fleet-event', { type: result.duplicate ? 'tag-duplicate' : 'tag-captured', tag: result.tag });
     return result;
+  }
+
+  /**
+   * Automatic 'Start' tag for a freshly rolling take: anchored at the TC
+   * master's display TC read right after roll confirmation, so the clip
+   * selector can always jump to a recording's beginning. startTc is unknown
+   * during recording, so offsetFrames lands null and the take's backfill
+   * fills it when verify settles — same lifecycle as a live capture.
+   * @param {object} take the take record (read-only here)
+   */
+  async _captureStartTag(take) {
+    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const tcJson = await master.getTimecode();
+    const absTc = tcJson?.display;
+    const masterUid = this._uid(master);
+    const masterDeck = take.decks.find((d) => d.uniqueId === masterUid) ?? take.decks[0];
+    let fps = take.decks.find((d) => d.fps)?.fps ?? null;
+    if (fps === null) {
+      try { fps = await master.getFps(); } catch { fps = null; }
+    }
+    return this.tagManager.capture({
+      take,
+      absTc,
+      label: START_TAG_LABEL,
+      source: TAG_SOURCES.LIVE,
+      takeFile: masterDeck?.commandedClip ?? null,
+      fps,
+    });
   }
 
   /**
@@ -809,6 +839,8 @@ export class FleetOrchestrator extends EventEmitter {
    * (`{takeName}_{mac4}`, D-9) concurrently → confirm roll per deck by
    * polling (ack ≠ rolling) → create the take record. Partial-failure policy
    * (b): healthy decks roll; failed decks are flagged, never abort the take.
+   * A take that rolls opens with an automatic 'Start' tag (clip-selector
+   * convenience); the tag is best effort — failure surfaces as tag-error.
    *
    * @param {{event?: string, round?: string|number, match?: string|number, take?: string|number,
    *          commandedDurationSec?: number|null, coldStart?: boolean, overrideGates?: boolean,
@@ -888,6 +920,14 @@ export class FleetOrchestrator extends EventEmitter {
     if (rolledCount > 0) {
       this._setFleetMode('RECORDING');
       this.loaded = null; // a new recording supersedes any loaded tag state
+      // Every recording that rolls opens with a 'Start' tag on the new take.
+      // Best effort: the take is already rolling, so a tag failure (master
+      // silent, etc.) is reported as tag-error and never aborts the take.
+      try {
+        await this._captureStartTag(takeRecord);
+      } catch (e) {
+        this.emit('tag-error', { takeName: takeRecord.takeName, error: e.message });
+      }
     }
     this.emit('fleet-event', { type: 'record-all', take: takeRecord.takeName, results, gate });
     return {

@@ -75,7 +75,8 @@ test('recordAll → stopAll happy path: gate, roll confirmation, take verified, 
   assert.ok(take.decks.every((d) => d.file && d.file.endsWith('.mp4')));
 
   const events = await eventStore.readAll('test-event');
-  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-disk', 'take-stopped', 'take-verified']);
+  // tag-added: the automatic 'Start' tag recordAll opens every take with.
+  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-disk', 'tag-added', 'take-stopped', 'take-verified']);
 });
 
 test('recordAll stamps the recording disk; verify stamps foundOn; replay restores both (field round 13)', async (t) => {
@@ -109,6 +110,30 @@ test('recordAll stamps the recording disk; verify stamps foundOn; replay restore
   const replayed = tm2.takes.get(rec.take.takeName);
   assert.equal(replayed.decks[0].disk.deviceName, 'sd1');
   assert.equal(replayed.decks[0].foundOn.workingsetIndex, 0);
+});
+
+test('recordAll opens every take with an automatic Start tag; verify backfills its offset', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+
+  // The clip selector gets one live 'Start' tag per recording, anchored on
+  // the new take; during recording the start TC is unknown → offset null.
+  let tags = orch.tagManager.list({ match: 1 });
+  assert.equal(tags.length, 1, 'exactly one tag: the automatic Start');
+  assert.equal(tags[0].label, 'Start');
+  assert.equal(tags[0].takeId, rec.take.takeName);
+  assert.equal(tags[0].source, 'live');
+  assert.equal(tags[0].offsetFrames, null);
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  // Verify settles startTc → the take listener backfills the Start offset.
+  await waitFor(() => orch.tagManager.list({ match: 1 })[0]?.offsetFrames !== null, { timeout: 5000 });
+  const [start] = orch.tagManager.list({ match: 1 });
+  assert.equal(typeof start.offsetFrames, 'number');
+
+  const events = await eventStore.readAll('test-event');
+  assert.ok(events.some((e) => e.type === 'tag-added'));
 });
 
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {

@@ -153,9 +153,10 @@ test('loadTag on idle seeks tag − preRoll (clamped, D-22), enters READY, sets 
     'clamped seek lands on the take in-point');
 
   // Snapshot carries the load-ready state + settings + tag counts.
+  // 3 tags: the automatic 'Start' (recordAll) + 'early' + 'mid'.
   const snap = orch.snapshot();
   assert.equal(snap.loaded.tagId, early.tag.id);
-  assert.equal(snap.tags.count, 2);
+  assert.equal(snap.tags.count, 3);
   assert.equal(snap.settings.preRollSec, 2);
 });
 
