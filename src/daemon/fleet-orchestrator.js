@@ -852,9 +852,54 @@ export class FleetOrchestrator extends EventEmitter {
       if (max + 1 > this.matchState.take) this.matchState.take = max + 1;
     }
     this.monitor.start();
+    await this._adoptInFlight();
     this._startAutoStopTimer();
     this.emit('started', results);
     return results;
+  }
+
+  /**
+   * Startup recovery (T6.1 / D-8): the decks keep rolling while the daemon
+   * is down, so a restart finds in-flight takes whose clips are still
+   * recording. Adopt them — mark adoptedAt, report the fleet RECORDING,
+   * persist take-adopted — so stop/verify/autostop operate on the real take
+   * instead of orphaning it. A deck recording a clip name no in-flight take
+   * owns is an orphan recording: surfaced (orphan-recording), never wrapped
+   * in a new take (never duplicate). A take whose verify died mid-flight
+   * stays FINALIZING and waits for the operator's re-verify.
+   */
+  async _adoptInFlight() {
+    if (!this.takeManager) return;
+    const inFlight = [...this.takeManager.takes.values()]
+      .filter((t) => t.status === TAKE_STATUS.RECORDING || t.status === TAKE_STATUS.FINALIZING);
+    const recordings = [];
+    for (const session of this.sessions.values()) {
+      try {
+        const rec = await session.getRecord();
+        if (rec && rec.recording === true) {
+          recordings.push({ uid: this._uid(session), clipName: rec.clipName ?? null });
+        }
+      } catch { /* unreadable at adoption: the take stays as replayed */ }
+    }
+    const strip = (n) => (typeof n === 'string' ? n.replace(/\.mp4$/i, '') : null);
+    let adopted = 0;
+    for (const take of inFlight) {
+      const names = new Set(take.decks.map((d) => strip(d.commandedClip ?? d.expectedFile)).filter(Boolean));
+      const matched = recordings.filter((r) => r.clipName && names.has(strip(r.clipName)));
+      if (matched.length === 0) continue;
+      take.adoptedAt = new Date().toISOString();
+      adopted += 1;
+      this.emit('fleet-event', { type: 'take-adopted', takeName: take.takeName, decks: matched.map((m) => m.uid) });
+      await this._auditDecision('take-adopted', { takeName: take.takeName, decks: matched.map((m) => m.uid) });
+    }
+    const owned = new Set();
+    for (const take of inFlight) for (const d of take.decks) owned.add(strip(d.commandedClip ?? d.expectedFile));
+    const orphans = recordings.filter((r) => !r.clipName || !owned.has(strip(r.clipName)));
+    if (orphans.length > 0) {
+      this.emit('fleet-event', { type: 'orphan-recording', decks: orphans.map((o) => o.uid), clipNames: orphans.map((o) => o.clipName) });
+      await this._auditDecision('orphan-recording', { decks: orphans.map((o) => o.uid), clipNames: orphans.map((o) => o.clipName) });
+    }
+    if (adopted > 0) this._setFleetMode('RECORDING');
   }
 
   /** Immutable snapshot for GET /api/state and WS subscribers. */

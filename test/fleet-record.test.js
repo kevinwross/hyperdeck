@@ -535,3 +535,47 @@ test('explicit preview restore persists and broadcasts (task-22)', async (t) => 
   assert.ok(events.some((e) => e.type === 'preview-restored'), 'the restore persists');
   assert.ok(broadcast.some((e) => e.type === 'preview-restored'), 'the restore broadcasts');
 });
+
+test('startup recovery adopts an in-progress recording and finishes it (T6.1)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-t61-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const fleet = await startFakeFleet({ decks: 2 });
+  t.after(() => fleet.stop());
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+
+  // Daemon A rolls a take and "dies" mid-record: stop() closes sockets but
+  // never touches the decks, so the fake fleet keeps rolling.
+  const a = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 't61', monitorIntervalMs: 200 });
+  await a.start();
+  await waitFor(() => a.monitor.isFresh(2000));
+  const rec = await a.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  assert.equal(rec.ok, true);
+  await a.stop();
+
+  // Daemon B restarts on the same log: the take is in flight again and the
+  // decks still roll its clips — it must be adopted, not duplicated. Replay
+  // mirrors startDaemon (index.js): takes/tags rebuild before start().
+  const b = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 't61', monitorIntervalMs: 200 });
+  const persisted = await eventStore.readAll('t61');
+  b.takeManager.loadFromEvents(persisted);
+  b.tagManager.loadFromEvents(persisted);
+  await b.start();
+  const take = b.takeManager.takes.get(rec.take.takeName);
+  assert.ok(take, 'the replayed take is in memory');
+  assert.equal(take.status, TAKE_STATUS.RECORDING);
+  assert.ok(take.adoptedAt, 'the take is adopted at startup');
+  assert.equal(b.fleetMode, 'RECORDING', 'the fleet reports the adopted recording');
+  const events = await eventStore.readAll('t61');
+  assert.ok(events.some((e) => e.type === 'take-adopted'), 'adoption persists');
+  assert.equal(b.takeManager.takes.size, 1, 'adoption never duplicates the take');
+
+  // The normal path finishes it.
+  const stop = await b.stopAll({ verifyDelayMs: 50 });
+  assert.deepEqual(stop.stillRecording, []);
+  await b.takeManager.settle();
+  assert.ok([TAKE_STATUS.VERIFIED, TAKE_STATUS.DEGRADED].includes(take.status));
+  await b.stop();
+});

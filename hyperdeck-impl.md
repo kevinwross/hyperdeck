@@ -146,7 +146,7 @@
 
 **Goal:** persistence recovery, stop-failure escalation, audit log, capacity guard, conformance audit, guarded fleet-format, NTP investigation, accessibility, docs.
 
-- [ ] **T6.1** startup recovery: adopt in-progress recordings; never duplicate (D-8). **Accept:** kill daemon mid-record → restart adopts the take. **Test:** fault-injection test.
+- [x] **T6.1** startup recovery: adopt in-progress recordings; never duplicate (D-8). **Accept:** kill daemon mid-record → restart adopts the take. **Test:** fault-injection test. — *done 2026-12-21: `_adoptInFlight()` runs at `start()` — in-flight takes whose clips still roll are marked `adoptedAt`, the fleet reports RECORDING, and `take-adopted` persists; a deck recording a clip no in-flight take owns surfaces as `orphan-recording` and is never wrapped in a new take; a take whose verify died stays FINALIZING for the operator's re-verify. Fault-injection test in `fleet-record.test.js` (daemon A dies mid-record, daemon B adopts and finishes it).*
 - [ ] **T6.2** stop-failure escalation + STILL RECORDING state (R-42). **Accept:** repeated stop failure alarms + visible state. **Test:** fault-injection.
 - [ ] **T6.3** audit log (action/actor/time/result/gate) + export (R-51). **Accept:** log written + exportable. **Test:** unit.
 - [ ] **T6.4** capacity guard + remaining-time alerts (R-48) + record-start threshold. **Accept:** low card warns/blocks. **Test:** fake full-card.
