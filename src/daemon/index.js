@@ -34,6 +34,22 @@ function readGitSha() {
   }
 }
 
+/** Post-mortem cap (housekeeping): dumps are timestamped, so names sort
+ *  chronologically; keep the newest `keep` and delete the rest. The event
+ *  log is NEVER auto-rotated — startup recovery replays it (D-8); archive
+ *  old <eventId>.jsonl files offline when they grow large. */
+export const POSTMORTEM_KEEP = 20;
+export async function prunePostMortems(dir, keep = POSTMORTEM_KEEP) {
+  try {
+    const names = (await fs.readdir(dir)).filter((f) => f.endsWith('.json')).sort();
+    const excess = names.slice(0, Math.max(0, names.length - keep));
+    for (const f of excess) await fs.rm(path.join(dir, f), { force: true });
+    return excess.length;
+  } catch {
+    return 0; // a missing or unreadable dir is not a crash path
+  }
+}
+
 /**
  * Boot the daemon (used by the CLI below and by the simulate-boot test).
  * @param {{mode?: 'simulate'|'armed', apiPort?: number, host?: string,
@@ -221,6 +237,7 @@ export async function startDaemon(opts = {}) {
     };
     await fs.mkdir(postMortemDir, { recursive: true });
     await fs.writeFile(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    await prunePostMortems(postMortemDir);
     log.error('error', `post-mortem written to ${file}`, { file });
   };
   const onUncaught = (e) => {

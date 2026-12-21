@@ -132,6 +132,20 @@ test('post-mortem dump lands under data/ when the daemon crashes (task-21)', asy
   assert.ok(Array.isArray(dump.commands) && dump.commands.length === 1, 'deck command rings are in the dump');
 });
 
+test('post-mortem pruning keeps the newest dumps (housekeeping)', async (t) => {
+  const { prunePostMortems, POSTMORTEM_KEEP } = await import('../src/daemon/index.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-pm-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  for (let i = 0; i < 25; i++) {
+    await fs.writeFile(path.join(dir, `exception-${String(i).padStart(2, '0')}.json`), '{}');
+  }
+  const removed = await prunePostMortems(dir, 5);
+  assert.equal(removed, 20, 'the oldest twenty go');
+  const left = (await fs.readdir(dir)).sort();
+  assert.deepEqual(left, ['exception-20.json', 'exception-21.json', 'exception-22.json', 'exception-23.json', 'exception-24.json'], 'the newest five stay');
+  assert.equal(POSTMORTEM_KEEP, 20, 'the daemon-wide cap is twenty');
+});
+
 test('GET /api/selftest runs the in-process sanity checks (task-24)', async (t) => {
   const { startDaemon } = await import('../src/daemon/index.js');
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-selftest-'));

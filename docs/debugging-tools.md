@@ -100,7 +100,7 @@ curl -s -X POST localhost:8383/api/seek-preview -H 'content-type: application/js
 ## 6. Logs and crashes
 
 - **Structured logs:** `--log-level error|warn|info|debug` (default info). One JSON record per line on stdout: `ts, level, category, message` + fields; Error fields carry stacks. Categories: `boot, gate, seek, verify, tag, ws, error`. The human boot banner stays.
-- **Post-mortems:** an uncaught exception or unhandled rejection logs with its stack, writes a JSON dump (state snapshot + last 200 event records + per-deck command rings) to `<dataDir>/postmortems/`, then exits nonzero. A failed dump never masks the crash.
+- **Post-mortems:** an uncaught exception or unhandled rejection logs with its stack, writes a JSON dump (state snapshot + last 200 event records + per-deck command rings) to `<dataDir>/postmortems/`, then exits nonzero. A failed dump never masks the crash. Dumps are capped at the newest 20 (older auto-delete after each write). The event log is **never auto-rotated** — startup recovery replays it (D-8); archive old `<eventId>.jsonl` files offline when they grow large.
 
 ```sh
 node src/daemon/index.js --armed --log-level debug 2>&1 | Select-String '"category":"gate"'
