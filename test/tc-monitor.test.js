@@ -147,3 +147,26 @@ test('sample ring records recent passes with lockstep verdicts (task-8)', async 
   assert.equal(typeof pass.lockstep.ok, 'boolean', 'the lockstep verdict is in the ring');
   assert.equal(monitor.sampleHistory(1).length, 1, 'limit slices to the newest pass');
 });
+
+test('monitor reports sample age and clock drift per deck (task-23)', async (t) => {
+  const { fleet, sessions, monitor } = await bootMonitor(t, 2, 100);
+  // A ≥3 s window is needed before drift means anything.
+  await waitFor(() => monitor.snapshot().decks.every((d) => d.driftPpm !== null), { timeout: 10000 });
+  for (const d of monitor.snapshot().decks) {
+    assert.ok(Math.abs(d.driftPpm) < 20000, `healthy deck drifts ~0 (got ${d.driftPpm} ppm)`);
+    assert.ok(d.lastSampleAgeMs !== null && d.lastSampleAgeMs < 1000, 'sample age is fresh');
+  }
+
+  // A frozen deck stops advancing: its TC-vs-wall ratio collapses.
+  fleet.decks[0].freezeTimecode();
+  await waitFor(() => {
+    const d = monitor.snapshot().decks.find((x) => x.uniqueId === sessions[0].state.uniqueId);
+    return d && d.driftPpm !== null && d.driftPpm < -500000;
+  }, { timeout: 10000 });
+  const snap = monitor.snapshot();
+  const frozen = snap.decks.find((x) => x.uniqueId === sessions[0].state.uniqueId);
+  const healthy = snap.decks.find((x) => x.uniqueId !== sessions[0].state.uniqueId);
+  assert.ok(frozen.driftPpm < -500000, 'frozen deck reads as large negative drift');
+  assert.ok(Math.abs(healthy.driftPpm) < 20000, 'the other deck stays healthy');
+  fleet.decks[0].unfreezeTimecode();
+});

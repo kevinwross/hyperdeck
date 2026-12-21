@@ -217,6 +217,23 @@ export class TcMonitor extends EventEmitter {
           // else: absorbed (same-frame collision) — health/judgedAt unchanged.
         }
         entry.lastSampleAt = Date.now();
+        // Clock drift (task-23): deck TC elapsed vs daemon wall elapsed over
+        // a ≥3 s window — frame quantization (±1 frame ≈ ±17 ms at 60 fps)
+        // bounds healthy drift at a few thousand ppm; a frozen or drifting
+        // deck separates by orders of magnitude.
+        if (seconds !== null) {
+          entry._wallSamples = entry._wallSamples ?? [];
+          entry._wallSamples.push({ wallMs: Date.now(), seconds });
+          // Cap must span the drift window at the fastest cadence: 100 samples
+          // covers ≥10 s at 100 ms, so a ≥3 s window always exists in-ring.
+          if (entry._wallSamples.length > 100) entry._wallSamples.splice(0, entry._wallSamples.length - 100);
+          const oldest = entry._wallSamples.find((s) => Date.now() - s.wallMs >= 3000);
+          const newest = entry._wallSamples[entry._wallSamples.length - 1];
+          if (oldest && newest && newest.wallMs - oldest.wallMs >= 3000) {
+            const ratio = (newest.seconds - oldest.seconds) / ((newest.wallMs - oldest.wallMs) / 1000);
+            entry.driftPpm = Math.round((ratio - 1) * 1e6);
+          }
+        }
       } catch {
         entry.health = HEALTH.UNREADABLE;
         entry.tc = null;
@@ -272,7 +289,13 @@ export class TcMonitor extends EventEmitter {
       lastSpreadSec: this.lastSpreadSec,
       decks: this.sessions.map((s) => {
         const e = this._state.get(s);
-        return e ? { ...e } : { uniqueId: s.state.uniqueId ?? s.uniqueId, health: HEALTH.UNKNOWN, tc: null, seconds: null, fps: null, lastSampleAt: null, judgedAt: null };
+        return e
+          ? {
+              ...e,
+              lastSampleAgeMs: e.lastSampleAt !== null ? Date.now() - e.lastSampleAt : null,
+              driftPpm: e.driftPpm ?? null,
+            }
+          : { uniqueId: s.state.uniqueId ?? s.uniqueId, health: HEALTH.UNKNOWN, tc: null, seconds: null, fps: null, lastSampleAt: null, judgedAt: null, lastSampleAgeMs: null, driftPpm: null };
       }),
     };
   }
