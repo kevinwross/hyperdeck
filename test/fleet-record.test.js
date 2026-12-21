@@ -484,3 +484,23 @@ test('recordAll refuses without persistence and while already RECORDING', async 
     /eventStore\+eventId/
   );
 });
+
+test('fault injection: a refusing deck degrades the take per policy (b) (task-18)', async (t) => {
+  const { fleet, orch } = await bootOrchestrator(t, { decks: 3 });
+  fleet.decks[1].setFaults({ refuseRecord: true });
+
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 2, take: 1 });
+  assert.equal(rec.ok, true, 'healthy decks still roll');
+  assert.equal(rec.rolledCount, 2);
+  assert.equal(rec.failedCount, 1);
+  assert.equal(orch.fleetMode, 'RECORDING');
+
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  const flagged = take.decks.find((d) => d.uniqueId === fleet.decks[1].uniqueId);
+  assert.equal(flagged.rolled, false);
+  assert.match(flagged.anomaly, /roll failed/);
+
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  assert.equal(take.status, TAKE_STATUS.DEGRADED, 'a refused deck degrades the take');
+});

@@ -35,7 +35,11 @@ function readGitSha() {
 /**
  * Boot the daemon (used by the CLI below and by the simulate-boot test).
  * @param {{mode?: 'simulate'|'armed', apiPort?: number, host?: string,
- *          decks?: number, dataDir?: string, settings?: object}} opts
+ *          decks?: number, dataDir?: string, settings?: object,
+ *          faults?: object|null}} opts
+ *   faults (simulate only, task-18): fake-deck fault injection
+ *   {slowMs, refuseRecord, unconfirmedRecord} applied to every fake deck at
+ *   boot — policy (b) and gate paths rehearse without hardware.
  * @returns {Promise<{api: object, orchestrator: FleetOrchestrator,
  *   fakeFleet: object|null, settingsStore: SettingsStore, eventStore: EventStore,
  *   stop: () => Promise<void>}>}
@@ -56,7 +60,7 @@ export async function startDaemon(opts = {}) {
     // Ephemeral roster pointing at in-process fake decks; the settings file
     // is not touched (simulate must not pollute real configuration).
     const deckCount = opts.decks ?? 4;
-    fakeFleet = await startFakeFleet({ decks: deckCount, host: '127.0.0.1' });
+    fakeFleet = await startFakeFleet({ decks: deckCount, host: '127.0.0.1', faults: opts.faults ?? null });
     roster = fakeFleet.decks.map((d) => ({
       uniqueId: d.uniqueId,
       name: d.name,
@@ -165,6 +169,7 @@ if (isMain) {
       host: arg('host'),
       decks: arg('decks') ? parseInt(arg('decks'), 10) : undefined,
       dataDir: arg('data-dir'),
+      faults: arg('faults') ? JSON.parse(arg('faults')) : undefined,
     });
     console.log(`hyperdeck daemon [${mode}] listening on http://${daemon.addr.host}:${daemon.addr.port}`);
     for (const r of daemon.connectResults) {

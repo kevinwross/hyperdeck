@@ -164,3 +164,44 @@ test('fakeUniqueId is MAC-format and stable; formatFrames round-trips', () => {
   assert.equal(formatFrames(60), '00:00:01:00');
   assert.equal(formatFrames(3600), '00:01:00:00');
 });
+
+test('fault injection: refuse, unconfirmed record, and slow responses (task-18)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const base = `http://127.0.0.1:${deck.restPort}/control/api/v1`;
+  const record = (body) => fetch(`${base}/transports/0/record`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  // Refusal: the record POST answers 400, nothing rolls.
+  deck.setFaults({ refuseRecord: true });
+  let r = await record({ recording: true, clipName: 'fault-refuse' });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /refused/);
+  assert.equal((await (await fetch(`${base}/transports/0/record`)).json()).recording, false);
+
+  // Unconfirmed: 204 but the recording flag never sets — the timeout signature.
+  deck.setFaults({ refuseRecord: false, unconfirmedRecord: true });
+  r = await record({ recording: true, clipName: 'fault-unconfirmed' });
+  assert.equal(r.status, 204);
+  assert.equal((await (await fetch(`${base}/transports/0/record`)).json()).recording, false);
+
+  // Slow: responses actually wait.
+  deck.setFaults({ unconfirmedRecord: false, slowMs: 300 });
+  const t0 = Date.now();
+  await fetch(`${base}/transports/0/timecode`);
+  assert.ok(Date.now() - t0 >= 250, 'a slow deck really delays its replies');
+  deck.setFaults({ slowMs: 0 });
+
+  // Boot-level faults apply to every deck of the fleet.
+  const fleet2 = await startFakeFleet({ decks: 2, faults: { refuseRecord: true } });
+  t.after(() => fleet2.stop());
+  for (const d of fleet2.decks) {
+    const rr = await fetch(`http://127.0.0.1:${d.restPort}/control/api/v1/transports/0/record`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recording: true }),
+    });
+    assert.equal(rr.status, 400, 'boot-level faults reach every deck');
+  }
+});

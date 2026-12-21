@@ -47,6 +47,11 @@ class FakeDeck {
     this.uniqueId = fakeUniqueId(index);
     this.name = `FAKE-${index}`;
     this.recording = false;
+    // Fault injection (task-18): rehearse policy (b) and gate paths without
+    // hardware. slowMs delays every REST response; refuseRecord answers the
+    // record POST with 400; unconfirmedRecord acks without rolling (the
+    // confirmation poll then sees nothing — the timeout signature).
+    this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false };
     this.clipName = null;
     this.recordStartMs = null;
     this.recordStartFrames = 0;
@@ -186,6 +191,18 @@ class FakeDeck {
     const server = this.restServer;
     this.restServer = null;
     if (server) await closeServer(server);
+  }
+
+  /** Fault injection (task-18): merge a fault patch at runtime. */
+  setFaults(patch) {
+    Object.assign(this.faults, patch ?? {});
+    return { ...this.faults };
+  }
+
+  /** Fault injection: the configured REST response delay, if any. */
+  async _faultDelay() {
+    const ms = this.faults?.slowMs ?? 0;
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
   }
 
   timecode() {
@@ -428,7 +445,8 @@ class FakeDeck {
     });
   }
 
-  handleRest(req, res) {
+  async handleRest(req, res) {
+    await this._faultDelay();
     const url = new URL(req.url, 'http://localhost');
     const p = url.pathname;
     const sendJson = (status, obj) => {
@@ -466,6 +484,12 @@ class FakeDeck {
         }
         if (parsed.recording) {
           if (this.recording) return sendJson(409, { error: 'already recording' });
+          if (this.faults.refuseRecord) return sendJson(400, { error: 'record refused (fault injection)' });
+          if (this.faults.unconfirmedRecord) {
+            // Ack without rolling: the roll-confirmation poll never sees
+            // recording:true — the timeout signature, not a refusal.
+            return send204();
+          }
           this.startRecording(typeof parsed.clipName === 'string' ? parsed.clipName : null);
         } else {
           this.stopRecording();
@@ -574,15 +598,10 @@ class FakeDeck {
   listenRest(host, port) {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
-        let result;
-        try {
-          result = this.handleRest(req, res);
-        } catch (e) {
+        this.handleRest(req, res).catch((e) => {
           if (!res.headersSent) res.writeHead(500);
           res.end(`internal error: ${e.message}`);
-          return;
-        }
-        if (result === undefined) return; // response completed in an end handler
+        });
       });
       server.on('error', reject);
       attachWebSocketServer(server, '/websocket', {
@@ -628,11 +647,12 @@ function closeServer(server) {
  *   fleet's roster (T5.4 add/remove tests).
  * @returns {Promise<{decks: FakeDeck[], stop: () => Promise<void>}>}
  */
-export async function startFakeFleet({ decks = 4, host = '127.0.0.1', ethPort = 0, restPort = 0, startIndex = 0 } = {}) {
+export async function startFakeFleet({ decks = 4, host = '127.0.0.1', ethPort = 0, restPort = 0, startIndex = 0, faults = null } = {}) {
   if (!Number.isInteger(decks) || decks < 1) throw new Error('decks must be a positive integer');
   const epochMs = Date.now();
   const list = [];
   for (let i = 0; i < decks; i++) list.push(new FakeDeck(startIndex + i, epochMs));
+  if (faults) for (const d of list) d.setFaults(faults);
   const portFor = (base, i) => (base === 0 ? 0 : base + i);
   await Promise.all(list.map((d, i) => d.listenEthernet(host, portFor(ethPort, i))));
   await Promise.all(list.map((d, i) => d.listenRest(host, portFor(restPort, i))));
