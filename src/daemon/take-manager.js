@@ -249,21 +249,7 @@ export class TakeManager extends EventEmitter {
         anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
         continue;
       }
-      const mac4 = mac4FromUniqueId(deck.uniqueId);
-      // A retake reuses the take name after a daemon restart; the deck keeps
-      // the older clip and renames the new file with a collision suffix
-      // ({takeName}_{mac4}_{NNNN}, bench 2026-12-08). Match both the
-      // commanded name and the deck's rename, then take the newest —
-      // first-match would anchor the take to a stale clip.
-      const matches = clips.filter((c) => {
-        if (typeof c.filePath !== 'string') return false;
-        if (!mac4) return stripDeckSuffix(c.filePath) === take.takeName;
-        const base = c.filePath.replace(/\.[A-Za-z0-9]+$/, '');
-        const prefix = `${take.takeName}_${mac4}`;
-        return base === prefix ||
-          (base.startsWith(`${prefix}_`) && /^\d{4}$/.test(base.slice(prefix.length + 1)));
-      });
-      const clip = matches.length > 0 ? matches.reduce((a, b) => newerClip(a, b)) : null;
+      const clip = this._matchClip(clips, deck, take);
       if (!clip) {
         deck.anomaly = `clip ${deck.expectedFile} not found on readback`;
         anomalies.push(`${deck.uniqueId}: ${deck.anomaly}`);
@@ -352,6 +338,103 @@ export class TakeManager extends EventEmitter {
       throw new Error(`cannot re-verify a ${take.status} take (${takeName}) — verify is in flight`);
     }
     return this._verify(take, { allowUnrolled: true });
+  }
+
+  /**
+   * Match a deck's take clip in a clip table: commanded name or collision
+   * rename, newest wins (findings §15) — the single matching rule verify and
+   * verify-preview share. Null when nothing matches.
+   */
+  _matchClip(clips, deck, take) {
+    const mac4 = mac4FromUniqueId(deck.uniqueId);
+    // A retake reuses the take name after a daemon restart; the deck keeps
+    // the older clip and renames the new file with a collision suffix
+    // ({takeName}_{mac4}_{NNNN}, bench 2026-12-08). Match both the
+    // commanded name and the deck's rename, then take the newest —
+    // first-match would anchor the take to a stale clip.
+    const matches = clips.filter((c) => {
+      if (typeof c.filePath !== 'string') return false;
+      if (!mac4) return stripDeckSuffix(c.filePath) === take.takeName;
+      const base = c.filePath.replace(/\.[A-Za-z0-9]+$/, '');
+      const prefix = `${take.takeName}_${mac4}`;
+      return base === prefix ||
+        (base.startsWith(`${prefix}_`) && /^\d{4}$/.test(base.slice(prefix.length + 1)));
+    });
+    return matches.length > 0 ? matches.reduce((a, b) => newerClip(a, b)) : null;
+  }
+
+  /**
+   * Verify preview (task-14): what post-take verify WOULD find right now —
+   * per-deck clip match (file, frameCount, startTc, fps), readback failures
+   * and anomalies, and the status verify would assign — computed without
+   * mutating the take or persisting anything. Read-only sibling of
+   * reVerify (task-5): "is the record stale, and would a repair help?"
+   * answers without running the repair.
+   */
+  async verifyPreview(takeName) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) {
+      throw new Error(`cannot preview verify of an in-flight take (${takeName}): verify owns it`);
+    }
+    const anomalies = [];
+    const decks = [];
+    for (const deck of take.decks) {
+      const row = {
+        uniqueId: deck.uniqueId,
+        rolled: deck.rolled,
+        file: deck.file ?? null,
+        frameCount: deck.frameCount ?? null,
+        startTc: deck.startTc ?? null,
+        fps: deck.fps ?? null,
+        anomaly: null,
+      };
+      let clips;
+      try {
+        clips = await this.readClips(deck.uniqueId);
+      } catch (e) {
+        row.anomaly = `clip read failed: ${e.message}`;
+        anomalies.push(`${deck.uniqueId}: ${row.anomaly}`);
+        decks.push(row);
+        continue;
+      }
+      const clip = this._matchClip(clips, deck, take);
+      if (!clip) {
+        row.anomaly = `clip ${deck.expectedFile} not found on readback`;
+        anomalies.push(`${deck.uniqueId}: ${row.anomaly}`);
+        decks.push(row);
+        continue;
+      }
+      row.file = clip.filePath;
+      row.frameCount = clip.frameCount ?? null;
+      const fpsMatch = /p(\d+(?:\.\d+)?)/.exec(clip.videoFormat?.name || '');
+      row.fps = fpsMatch ? parseFloat(fpsMatch[1]) : null;
+      if (!clip.startTimecode) {
+        row.anomaly = 'startTimecode missing on readback';
+        anomalies.push(`${deck.uniqueId}: ${row.anomaly}`);
+      } else {
+        row.startTc = clip.startTimecode;
+        if (durationOffCommand(clip.frameCount, row.fps, take.commandedDurationSec)) {
+          row.anomaly = `duration ${clip.frameCount}fr off commanded ${take.commandedDurationSec}s (§12 rule 3)`;
+          anomalies.push(`${deck.uniqueId}: ${row.anomaly}`);
+        }
+      }
+      decks.push(row);
+    }
+    // Cross-deck start agreement, mirroring _verify (single-deck takes have
+    // nothing to compare against).
+    const starts = decks.filter((d) => d.startTc && d.fps);
+    if (starts.length >= 2) {
+      const secs = starts.map((d) => tcToSeconds(d.startTc, d.fps));
+      const spread = Math.max(...secs) - Math.min(...secs);
+      if (spread > START_TC_TOLERANCE_SEC) {
+        anomalies.push(`start TC spread ${(spread * 1000).toFixed(0)} ms > tolerance ${START_TC_TOLERANCE_SEC * 1000} ms`);
+      }
+    }
+    const wouldBeStatus = anomalies.length > 0 || take.gate?.degraded
+      ? TAKE_STATUS.DEGRADED
+      : TAKE_STATUS.VERIFIED;
+    return { takeName, status: take.status, wouldBeStatus, anomalies, decks };
   }
 
   /**

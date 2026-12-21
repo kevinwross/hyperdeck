@@ -229,6 +229,38 @@ test('re-verify repairs a stale degraded take and refuses in-flight takes (task-
   await orch.takeManager.settle();
 });
 
+test('verify-preview reports what verify would find without mutating the take (task-14)', async (t) => {
+  const { fleet, orch } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 9, take: 1 });
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  assert.equal(take.status, TAKE_STATUS.VERIFIED);
+
+  // Clean table: preview agrees with the record.
+  let preview = await orch.takeManager.verifyPreview(take.takeName);
+  assert.equal(preview.status, TAKE_STATUS.VERIFIED);
+  assert.equal(preview.wouldBeStatus, TAKE_STATUS.VERIFIED);
+  assert.deepEqual(preview.anomalies, []);
+  assert.ok(preview.decks.every((d) => d.file && Number.isFinite(d.frameCount)));
+
+  // A deck's clips vanish (the _1_14 late-publish shape, inverted): the
+  // preview sees the gap the record does not, without touching the record.
+  const saved = [...fleet.decks[0].clips];
+  fleet.decks[0].clips.length = 0;
+  preview = await orch.takeManager.verifyPreview(take.takeName);
+  assert.equal(take.status, TAKE_STATUS.VERIFIED, 'the record is untouched by a preview');
+  assert.equal(preview.wouldBeStatus, TAKE_STATUS.DEGRADED);
+  const gap = preview.decks.find((d) => d.uniqueId === fleet.decks[0].uniqueId);
+  assert.match(gap.anomaly, /not found on readback/);
+  fleet.decks[0].clips.push(...saved);
+
+  // Restored: the gap closes and the verdict flips back.
+  preview = await orch.takeManager.verifyPreview(take.takeName);
+  assert.equal(preview.wouldBeStatus, TAKE_STATUS.VERIFIED);
+  assert.deepEqual(preview.anomalies, []);
+});
+
 test('readClipsFor shows both clip planes with per-clip map usability (task-7)', async (t) => {
   const { orch, uids } = await bootOrchestrator(t, { decks: 2 });
   const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 8, take: 1 });

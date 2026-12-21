@@ -346,6 +346,13 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         if (!orchestrator.takeManager) throw new Error('takes require persistence (eventStore+eventId)');
         return sendJson(res, 200, await orchestrator.takeManager.reVerify(decodeURIComponent(reverifyMatch[1])));
       }
+      // Debugging surface (task-14): what verify would find now, read-only —
+      // the sibling of re-verify above, without running the repair.
+      const verifyPreviewMatch = /^\/api\/takes\/([^/]+)\/verify-preview$/.exec(pathname);
+      if (verifyPreviewMatch && req.method === 'GET') {
+        if (!orchestrator.takeManager) throw new Error('takes require persistence (eventStore+eventId)');
+        return sendJson(res, 200, await orchestrator.takeManager.verifyPreview(decodeURIComponent(verifyPreviewMatch[1])));
+      }
       const tagIdRoute = /^\/api\/tags\/([^/]+)$/.exec(pathname);
       if (tagIdRoute && (req.method === 'PATCH' || req.method === 'DELETE')) {
         const id = decodeURIComponent(tagIdRoute[1]);
