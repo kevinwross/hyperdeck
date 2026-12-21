@@ -202,6 +202,33 @@ test('dryRun gate probe: verdict and tiers without rolling (task-4)', async (t) 
   fleet.decks[0].unfreezeTimecode();
 });
 
+test('re-verify repairs a stale degraded take and refuses in-flight takes (task-5)', async (t) => {
+  const { orch } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 5, take: 1 });
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  assert.equal(take.status, TAKE_STATUS.VERIFIED);
+
+  // Stale state as _1_14 left it: the clip published after verify ran, so
+  // the record says never-rolled with a confirmation-timeout anomaly.
+  take.decks[0].rolled = false;
+  take.decks[0].anomaly = 'roll failed (not confirmed within timeout)';
+  take.status = TAKE_STATUS.DEGRADED;
+
+  const repaired = await orch.takeManager.reVerify(take.takeName);
+  assert.equal(repaired.status, TAKE_STATUS.VERIFIED, 're-verify finds the clip and re-verifies');
+  assert.equal(repaired.decks[0].anomaly, null, 'stale anomaly cleared');
+  assert.equal(repaired.decks[0].rolled, true, 'readback outranks the confirm flag');
+  assert.ok(repaired.decks[0].file, 'deck record carries the clip file again');
+
+  // In-flight refusal: a RECORDING take's verify is owned by finalize.
+  const rec2 = await orch.recordAll({ event: 'ev', round: 'r', match: 5, take: 2 });
+  await assert.rejects(orch.takeManager.reVerify(rec2.take.takeName), /in flight/);
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+});
+
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {
   const { fleet, orch, uids } = await bootOrchestrator(t);
 

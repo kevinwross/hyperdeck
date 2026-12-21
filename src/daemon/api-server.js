@@ -309,6 +309,13 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       }
       // Tag edit (R-20: labels editable after the fact, ≤16) + delete with
       // undo window (R-56). Both run before the 405 catch-all.
+      // Debugging surface (task-5): re-run post-take verify on a settled
+      // take — clips published after the first verify are picked up.
+      const reverifyMatch = /^\/api\/takes\/([^/]+)\/re-verify$/.exec(pathname);
+      if (reverifyMatch && req.method === 'POST') {
+        if (!orchestrator.takeManager) throw new Error('takes require persistence (eventStore+eventId)');
+        return sendJson(res, 200, await orchestrator.takeManager.reVerify(decodeURIComponent(reverifyMatch[1])));
+      }
       const tagIdRoute = /^\/api\/tags\/([^/]+)$/.exec(pathname);
       if (tagIdRoute && (req.method === 'PATCH' || req.method === 'DELETE')) {
         const id = decodeURIComponent(tagIdRoute[1]);

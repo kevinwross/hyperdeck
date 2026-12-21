@@ -205,7 +205,7 @@ export class TakeManager extends EventEmitter {
     this.emit('take', { ...take });
     const verify = (async () => {
       if (verifyDelayMs > 0) await new Promise((r) => setTimeout(r, verifyDelayMs));
-      return this._verify(take);
+      return this._verify(take, { allowUnrolled: false });
     })().catch(async (e) => {
       // Verification infrastructure failure is itself a degrade, never silence.
       take.status = TAKE_STATUS.DEGRADED;
@@ -220,14 +220,27 @@ export class TakeManager extends EventEmitter {
     return take;
   }
 
-  async _verify(take) {
+  /**
+   * Post-take verification: readback per deck, cross-deck start agreement,
+   * duration truth, status recomputation, persisted verdict event.
+   *
+   * allowUnrolled (re-verify only, task-5): decks the first pass flagged
+   * "never rolled" are read back anyway — roll confirmation timing out is
+   * not the same as no footage (field case _1_14: the master's clip
+   * published after verify ran). A clip found on readback outranks the
+   * confirmation flag: the deck demonstrably rolled.
+   */
+  async _verify(take, { allowUnrolled = false } = {}) {
     const anomalies = [];
     // Per-deck readback.
     for (const deck of take.decks) {
-      if (!deck.rolled) {
+      if (!deck.rolled && !allowUnrolled) {
         anomalies.push(`${deck.uniqueId}: never rolled`);
         continue;
       }
+      // A fresh pass replaces stale anomalies from an earlier one; failure
+      // paths below set them again, so nothing goes silent.
+      deck.anomaly = null;
       let clips;
       try {
         clips = await this.readClips(deck.uniqueId);
@@ -258,6 +271,7 @@ export class TakeManager extends EventEmitter {
       }
       deck.file = clip.filePath;
       deck.frameCount = clip.frameCount ?? null;
+      if (!deck.rolled) deck.rolled = true; // readback outranks the confirm flag
       // Where the clip was FOUND (field round 13): the deck's record target at
       // verify time. Aim (disk at roll) and landing can differ when the deck
       // failed over mid-take — the mismatch is recorded, never judged: a move
@@ -321,6 +335,23 @@ export class TakeManager extends EventEmitter {
     );
     this.emit('take', { ...take, decks: take.decks.map((d) => ({ ...d })) });
     return take;
+  }
+
+  /**
+   * Re-run verification on demand for a SETTLED take (debugging surface,
+   * task-5): clips published after the original verify ran are picked up on
+   * the second pass. Refuses while the take is still moving — finalize's
+   * async verify owns RECORDING/FINALIZING takes. Persists a fresh
+   * take-verified/take-degraded event (same types the first pass writes),
+   * so replay and audit see the newest verdict.
+   */
+  async reVerify(takeName) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) {
+      throw new Error(`cannot re-verify a ${take.status} take (${takeName}) — verify is in flight`);
+    }
+    return this._verify(take, { allowUnrolled: true });
   }
 
   /**
