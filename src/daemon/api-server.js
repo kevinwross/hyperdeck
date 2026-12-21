@@ -36,6 +36,9 @@ const MIME = {
 /**
  * @param {{orchestrator: import('./fleet-orchestrator.js').FleetOrchestrator, uiDir: string,
  *          sharedDir?: string|null, host?: string, port?: number}} opts
+ *          daemonInfo?: {version: string, startedAt: string}|null — process
+ *          identity from the daemon entry (git SHA + boot time), merged into
+ *          every state assembly as the `daemon` block.
  *   sharedDir: src/shared — served under /shared/ so the UI can import its
  *   sanctioned dependency (src/ui → src/shared) at runtime. .js only.
  */
@@ -90,12 +93,32 @@ function maskSettings(s) {
   return out;
 }
 
-export function createApiServer({ orchestrator, uiDir, sharedDir = null, settingsStore = null, host = '127.0.0.1', port = 0 }) {
+export function createApiServer({ orchestrator, uiDir, sharedDir = null, settingsStore = null, host = '127.0.0.1', port = 0, daemonInfo = null }) {
   if (!orchestrator) throw new Error('createApiServer requires an orchestrator');
   if (!uiDir) throw new Error('createApiServer requires uiDir');
   const uiRoot = path.resolve(uiDir);
   const sharedRoot = path.resolve(sharedDir || path.resolve(uiDir, '..', 'shared'));
   const wsClients = new Set();
+
+  // Process-level facts about THIS daemon instance, merged into every state
+  // assembly (HTTP /api/state and the WS pushes share one assembler): the
+  // version stamp answers "is the running daemon the code I think it is?"
+  // after a restart or a stale background job, and seq grows per assembly so
+  // a client can detect a push it never saw.
+  const bootAt = Date.now();
+  let snapshotSeq = 0;
+  const stateSnapshot = () => {
+    snapshotSeq += 1;
+    return {
+      ...orchestrator.snapshot(),
+      daemon: {
+        version: daemonInfo?.version ?? 'unknown',
+        startedAt: daemonInfo?.startedAt ?? new Date(bootAt).toISOString(),
+        uptimeSec: Math.round((Date.now() - bootAt) / 100) / 10,
+        seq: snapshotSeq,
+      },
+    };
+  };
 
   const sendJson = (res, status, obj) => {
     const body = JSON.stringify(obj);
@@ -284,7 +307,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         sendJson(res, 405, { error: `no POST route: ${pathname}` });
         return;
       }
-      if (pathname === '/api/state') return sendJson(res, 200, orchestrator.snapshot());
+      if (pathname === '/api/state') return sendJson(res, 200, stateSnapshot());
       if (pathname === '/api/fms') {
         // FMS state read (M5.5 Fleet Control card): arm flag + rolling take.
         if (!orchestrator.fmsAdapter) throw new Error('FMS adapter is not configured (settings.fms)');
@@ -366,7 +389,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   attachWebSocketServer(server, '/ws', {
     onConnection: (conn) => {
       wsClients.add(conn);
-      conn.send({ type: 'state', state: orchestrator.snapshot() });
+      conn.send({ type: 'state', state: stateSnapshot() });
       conn.on('close', () => wsClients.delete(conn));
       conn.on('message', () => { /* M1: push channel only */ });
     },
@@ -393,7 +416,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   // 500 ms too, so every push carries fresh TC); event pushes stay for
   // instant changes.
   const stateTimer = setInterval(() => {
-    broadcast({ type: 'state', state: orchestrator.snapshot() });
+    broadcast({ type: 'state', state: stateSnapshot() });
   }, 500);
 
   const listen = () => new Promise((resolve, reject) => {

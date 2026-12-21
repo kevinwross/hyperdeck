@@ -38,6 +38,15 @@ test('simulate boot: UI served, /api/state returns, WS pushes', async (t) => {
   assert.equal(state.decks.length, 3);
   assert.ok(state.decks.every((d) => d.connected === true && d.timecode), 'every deck connected with a timecode');
 
+  // (b2) Daemon identity block: version stamp + boot info + a snapshot
+  // sequence that grows per assembly (a client can detect a push it missed).
+  assert.ok(state.daemon, 'state carries a daemon block');
+  assert.equal(typeof state.daemon.version, 'string');
+  assert.ok(!Number.isNaN(Date.parse(state.daemon.startedAt)), 'startedAt parses as ISO');
+  assert.ok(state.daemon.uptimeSec >= 0);
+  const state2 = await (await fetch(`${base}/api/state`)).json();
+  assert.ok(state2.daemon.seq > state.daemon.seq, 'snapshot seq grows per assembly');
+
   // (c) WS push: initial state, then a live deck-state when a deck records.
   const ws = new WebSocket(`ws://${daemon.addr.host}:${daemon.addr.port}/ws`);
   t.after(() => { if (ws.readyState < WebSocket.CLOSING) ws.close(); });

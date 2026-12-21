@@ -7,6 +7,7 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promises as fs } from 'node:fs';
+import { execSync } from 'node:child_process';
 import os from 'node:os';
 import { startFakeFleet } from '../../tools/fake-deck-server.js';
 import { FleetOrchestrator } from './fleet-orchestrator.js';
@@ -17,6 +18,19 @@ import { EventStore } from './event-store.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const UI_DIR = path.join(REPO_ROOT, 'src', 'ui');
+
+/** Short git SHA of the running checkout. "unknown" when git is absent or the
+ * tree is not a repo (Pi deployments ship no git) — a hint, never a gate. */
+function readGitSha() {
+  try {
+    const sha = execSync('git rev-parse --short HEAD', {
+      cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
+    }).toString().trim();
+    return sha || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 /**
  * Boot the daemon (used by the CLI below and by the simulate-boot test).
@@ -115,7 +129,10 @@ export async function startDaemon(opts = {}) {
     postRollSec: settings.fms?.postRollSec ?? 0,
   });
   orchestrator.fmsAdapter = fmsAdapter;
-  const api = createApiServer({ orchestrator, uiDir: UI_DIR, settingsStore, host, port: apiPort });
+  const api = createApiServer({
+    orchestrator, uiDir: UI_DIR, settingsStore, host, port: apiPort,
+    daemonInfo: { version: readGitSha(), startedAt: new Date().toISOString() },
+  });
   const addr = await api.listen();
   const connectResults = await orchestrator.start();
 
