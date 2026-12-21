@@ -348,6 +348,20 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         if (!settingsStore) throw new Error('settings endpoint requires a settings store (daemon wiring)');
         return sendJson(res, 200, maskSettings(await settingsStore.load()));
       }
+      // Debugging surface (task-10): settings provenance — per-key file vs
+      // default source and the file's last write time. The settings route
+      // above keeps its exact response shape (the UI reads it as the
+      // profile); provenance rides beside it, masked like every response.
+      if (pathname === '/api/settings/provenance') {
+        if (!settingsStore) throw new Error('settings endpoint requires a settings store (daemon wiring)');
+        const prov = await settingsStore.loadProvenance();
+        return sendJson(res, 200, {
+          settings: maskSettings(prov.settings),
+          source: prov.source,
+          lastWrite: prov.lastWrite,
+          fileExists: prov.fileExists,
+        });
+      }
       if (pathname === '/api/decks') return sendJson(res, 200, orchestrator.snapshot().decks);
       if (pathname === '/api/takes') {
         const takes = orchestrator.takeManager ? [...orchestrator.takeManager.takes.values()] : [];

@@ -54,6 +54,13 @@ export class SettingsStore {
       if (e.code === 'ENOENT') return structuredClone(DEFAULT_SETTINGS);
       throw e;
     }
+    // Shallow-merge over defaults; unknown keys pass through (forward compat),
+    // missing keys take the default. Malformed input throws from _parse.
+    return { ...structuredClone(DEFAULT_SETTINGS), ...this._parse(text) };
+  }
+
+  /** Parse + shape-validate the file body; throws loudly on malformed input. */
+  _parse(text) {
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -63,9 +70,45 @@ export class SettingsStore {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error(`settings file must contain a JSON object (${this.file})`);
     }
-    // Shallow-merge over defaults; unknown keys pass through (forward compat),
-    // missing keys take the default.
-    return { ...structuredClone(DEFAULT_SETTINGS), ...parsed };
+    return parsed;
+  }
+
+  /**
+   * Settings with provenance (task-10): the merged profile plus, per
+   * top-level key, whether the file supplied it or the default did, and the
+   * file's last write time (mtime; null when no file exists). Read-only
+   * companion to load() — load()'s merge/mask semantics stay untouched, and
+   * values are the caller's to mask (the route masks the FMS key, R-49).
+   */
+  async loadProvenance() {
+    let text = null;
+    let stat = null;
+    try {
+      text = await fs.readFile(this.file, 'utf8');
+      stat = await fs.stat(this.file);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    const parsedFile = text === null ? null : this._parse(text);
+    const fileKeys = parsedFile === null ? null : Object.keys(parsedFile);
+    const settings = parsedFile === null
+      ? structuredClone(DEFAULT_SETTINGS)
+      : { ...structuredClone(DEFAULT_SETTINGS), ...parsedFile };
+    const source = {};
+    for (const k of Object.keys(DEFAULT_SETTINGS)) {
+      source[k] = fileKeys !== null && fileKeys.includes(k) ? 'file' : 'default';
+    }
+    // Forward-compat keys pass through load(); by definition they came from
+    // the file.
+    if (fileKeys !== null) {
+      for (const k of fileKeys) if (!(k in source)) source[k] = 'file';
+    }
+    return {
+      settings,
+      source,
+      lastWrite: stat !== null ? stat.mtime.toISOString() : null,
+      fileExists: text !== null,
+    };
   }
 
   /**

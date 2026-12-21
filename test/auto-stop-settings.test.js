@@ -204,6 +204,33 @@ test('settings API: both routes refuse loudly without a settings store', async (
   r = await put(plain.base, '/api/settings', { eventName: 'x' });
   assert.equal(r.status, 400);
   assert.match((await r.json()).error, /requires a settings store/);
+  const prov = await fetch(`${plain.base}/api/settings/provenance`);
+  assert.equal(prov.status, 400);
+  assert.match((await prov.json()).error, /requires a settings store/);
+});
+
+test('settings provenance marks file-sourced vs default keys and masks the key (task-10)', async (t) => {
+  const { base } = await boot(t);
+
+  // No file yet: every key defaults, no write time, no file.
+  let prov = await (await fetch(`${base}/api/settings/provenance`)).json();
+  assert.equal(prov.fileExists, false);
+  assert.equal(prov.lastWrite, null);
+  assert.equal(prov.source.preRollSec, 'default');
+  assert.equal(prov.source.fms, 'default');
+
+  // PUT saves the merged profile: the file is authoritative from here on.
+  await put(base, '/api/settings', { preRollSec: 7, fms: { key: 'secret-2' } });
+  prov = await (await fetch(`${base}/api/settings/provenance`)).json();
+  assert.equal(prov.fileExists, true);
+  assert.ok(!Number.isNaN(Date.parse(prov.lastWrite)), 'lastWrite is the file mtime');
+  assert.equal(prov.source.preRollSec, 'file');
+  assert.equal(prov.source.fms, 'file');
+  assert.equal(prov.source.autoStopDurationSec, 'file', 'the saved profile carries every key');
+
+  // Masking survives provenance (R-49).
+  assert.equal(prov.settings.fms.key, '••••••••');
+  assert.ok(!JSON.stringify(prov).includes('secret-2'), 'key absent from the provenance response');
 });
 
 test('settings API: masked GET, validated PUT, orchestrator re-derivation', async (t) => {
