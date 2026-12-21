@@ -199,6 +199,37 @@ test('GET /api/events tails the event store, scoped and validated (task-6)', asy
   assert.match((await bad.json()).error, /since/);
 });
 
+test('GET /api/events/integrity scans the store and reports ok/corrupt (task-17)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-integ-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'integ-test' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  await eventStore.append('integ-test', 'gate-verdict', { verdict: 'proceed' });
+
+  let report = await (await fetch(`${base}/api/events/integrity`)).json();
+  assert.equal(report.ok, true);
+  assert.equal(report.records, 1);
+
+  await fs.appendFile(path.join(dir, 'events', 'integ-test.jsonl'), '{ broken\n', 'utf8');
+  report = await (await fetch(`${base}/api/events/integrity`)).json();
+  assert.equal(report.ok, false);
+  assert.equal(report.corrupt.length, 1);
+  assert.equal(report.corrupt[0].line, 2);
+});
+
 test('GET /api/decks/:id/clips answers both clip planes; unknown deck refuses (task-7)', async (t) => {
   const fleet = await startFakeFleet({ decks: 2 });
   const roster = fleet.decks.map((d) => ({

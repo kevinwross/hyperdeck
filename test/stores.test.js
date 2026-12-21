@@ -110,3 +110,40 @@ test('event-store readSince tails by seq with a limit (task-6)', async (t) => {
   assert.deepEqual(capped.map((r) => r.type), ['a', 'b']);
   assert.deepEqual(await store.readSince('missing-ev', 0), []);
 });
+
+test('integrity scan reports corrupt lines with numbers and excerpts, mutates nothing (task-17)', async (t) => {
+  const dir = await tmpDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new EventStore({ dir });
+  await store.append('scan-ev', 'a', { i: 1 });
+  await store.append('scan-ev', 'b', { i: 2 });
+
+  // Clean scan before tampering.
+  let report = await store.integrity('scan-ev');
+  assert.equal(report.records, 2);
+  assert.deepEqual(report.corrupt, []);
+
+  // Tamper: one unparseable line, one shape-invalid line, one missing seq.
+  const file = path.join(dir, 'scan-ev.jsonl');
+  await fs.appendFile(file, '{ not json\n', 'utf8');
+  await fs.appendFile(file, '[1,2,3]\n', 'utf8');
+  await fs.appendFile(file, JSON.stringify({ ts: 'x', type: 'c' }) + '\n', 'utf8');
+  await store.append('scan-ev', 'd', { i: 4 }); // append after tampering still works (seq = lines+1)
+
+  report = await store.integrity('scan-ev');
+  assert.equal(report.records, 3, 'the intact records still count');
+  assert.equal(report.corrupt.length, 3);
+  assert.equal(report.corrupt[0].line, 3);
+  assert.match(report.corrupt[0].problem, /unparseable/);
+  assert.equal(report.corrupt[1].problem, 'not a JSON object');
+  assert.equal(report.corrupt[2].problem, 'missing seq/type');
+  assert.ok(report.corrupt.every((c) => typeof c.excerpt === 'string'));
+
+  // Missing event: clean zero-record scan, not an error.
+  const missing = await store.integrity('never-written');
+  assert.equal(missing.records, 0);
+  assert.deepEqual(missing.corrupt, []);
+
+  // The read path still fails loudly on the first corrupt line (unchanged).
+  await assert.rejects(store.readAll('scan-ev'), /corrupt record/);
+});

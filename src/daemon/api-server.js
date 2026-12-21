@@ -456,6 +456,14 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           events,
         });
       }
+      // Debugging surface (task-17): the store is the single source of truth;
+      // this scans it for corrupt lines without mutating it.
+      if (pathname === '/api/events/integrity') {
+        if (!orchestrator.eventStore) throw new Error('events require persistence (eventStore+eventId)');
+        if (!orchestrator.eventId) throw new Error('events require an event id (settings.eventId)');
+        const report = await orchestrator.eventStore.integrity(orchestrator.eventId);
+        return sendJson(res, 200, { ...report, ok: report.corrupt.length === 0 });
+      }
       // Debugging surface: what the deck shows the daemon right now, on both
       // clip planes, with per-clip timeline-map usability.
       const clipsRoute = /^\/api\/decks\/([^/]+)\/clips$/.exec(pathname);

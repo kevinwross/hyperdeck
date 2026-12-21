@@ -116,4 +116,42 @@ export class EventStore {
       .map((n) => n.slice(0, -'.jsonl'.length))
       .sort();
   }
+
+  /**
+   * Integrity scan (task-17): walk the event file line by line and report
+   * every unparseable or shape-invalid line with its 1-based line number,
+   * an excerpt, and the count of intact records. The read path fails loudly
+   * on the FIRST bad line; diagnosis wants the whole picture — how many,
+   * where — without mutating anything. Missing file → clean zero-record scan.
+   * @param {string} eventId event scope to scan
+   */
+  async integrity(eventId) {
+    const file = this._fileFor(eventId);
+    let text;
+    try {
+      text = await fs.readFile(file, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') return { eventId, file, records: 0, corrupt: [] };
+      throw e;
+    }
+    const lines = text.split('\n');
+    const corrupt = [];
+    let records = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      let problem = null;
+      let rec = null;
+      try {
+        rec = JSON.parse(line);
+      } catch (e) {
+        problem = `unparseable JSON: ${e.message}`;
+      }
+      if (!problem && (!rec || typeof rec !== 'object' || Array.isArray(rec))) problem = 'not a JSON object';
+      if (!problem && (typeof rec.seq !== 'number' || !rec.type)) problem = 'missing seq/type';
+      if (problem) corrupt.push({ line: i + 1, problem, excerpt: line.slice(0, 120) });
+      else records++;
+    }
+    return { eventId, file, records, corrupt };
+  }
 }
