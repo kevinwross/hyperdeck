@@ -117,7 +117,7 @@ export class FleetOrchestrator extends EventEmitter {
         const p = this.tagManager.backfillTakeStart(take.takeName, take.startTc, fps)
           .catch((e) => {
             this.emit('tag-error', { takeName: take.takeName, error: e.message });
-            this._auditDecision('tag-error', { takeName: take.takeName, error: e.message, phase: 'backfill' });
+            this._auditDecision('tag-error', { takeName: take.takeName, error: e.message, phase: 'backfill' }, 'daemon:tag-backfill');
           })
           .finally(() => this._backfills.delete(p));
         this._backfills.add(p);
@@ -378,7 +378,7 @@ export class FleetOrchestrator extends EventEmitter {
       elapsedSec: Math.round(elapsedSec),
       budgetSec: this.autoStop.budgetSec,
     });
-    this.stopAll()
+    this.stopAll({ actor: 'daemon:auto-stop' })
       .catch((e) => this.emit('monitor-error', e))
       .finally(() => { this._autoStopFired = false; });
   }
@@ -391,11 +391,14 @@ export class FleetOrchestrator extends EventEmitter {
    * channel. Best effort by design — an audit append that fails must not
    * break the operation it records, so the failure is named and routed to
    * the fleet-event channel instead of being swallowed.
+   *
+   * actor (R-51) is explicit at the call site and never guessed: 'rest'/'ws'
+   * for client-submitted actions, 'daemon:<reason>' for automatic ones.
    */
-  async _auditDecision(type, payload) {
+  async _auditDecision(type, payload, actor = 'daemon') {
     if (!this.eventStore) return;
     try {
-      await this.eventStore.append(this.eventId, type, payload);
+      await this.eventStore.append(this.eventId, type, { ...payload, actor });
     } catch (e) {
       this.emit('fleet-event', { type: 'audit-error', auditType: type, error: e.message });
     }
@@ -420,7 +423,7 @@ export class FleetOrchestrator extends EventEmitter {
     try {
       return await this._captureTag(opts);
     } catch (e) {
-      await this._auditDecision('tag-error', { error: e.message, takeName: opts?.takeName ?? null, phase: 'capture' });
+      await this._auditDecision('tag-error', { error: e.message, takeName: opts?.takeName ?? null, phase: 'capture' }, opts?.actor ?? 'daemon');
       throw e;
     }
   }
@@ -577,16 +580,16 @@ export class FleetOrchestrator extends EventEmitter {
    */
   /** Public load-ready with the audit trail: busy refusals and throws both
    *  persist a load-refusal decision event. */
-  async loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+  async loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, actor = 'daemon' } = {}) {
     try {
-      return await this._loadTag(tagId, { perDeckTimeoutMs });
+      return await this._loadTag(tagId, { perDeckTimeoutMs, actor });
     } catch (e) {
-      await this._auditDecision('load-refusal', { tagId, reason: e.message, phase: 'throw' });
+      await this._auditDecision('load-refusal', { tagId, reason: e.message, phase: 'throw' }, actor);
       throw e;
     }
   }
 
-  async _loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+  async _loadTag(tagId, { perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, actor = 'daemon' } = {}) {
     if (!this.tagManager) throw new Error('loadTag requires an eventStore+eventId');
     const tag = this.tagManager.get(tagId);
     if (!tag) throw new Error(`unknown tag: ${tagId}`);
@@ -596,7 +599,7 @@ export class FleetOrchestrator extends EventEmitter {
     // D-21: inert during rec/play (mark-ready only — the UI surfaces the reason).
     if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
       const reason = `fleet is ${this.fleetMode}; tag click does not seek (D-21)`;
-      await this._auditDecision('load-refusal', { tagId, reason, phase: 'busy' });
+      await this._auditDecision('load-refusal', { tagId, reason, phase: 'busy' }, actor);
       return { seeked: false, reason, tagId };
     }
     if (!take.startTc) {
@@ -982,14 +985,14 @@ export class FleetOrchestrator extends EventEmitter {
       take.adoptedAt = new Date().toISOString();
       adopted += 1;
       this.emit('fleet-event', { type: 'take-adopted', takeName: take.takeName, decks: matched.map((m) => m.uid) });
-      await this._auditDecision('take-adopted', { takeName: take.takeName, decks: matched.map((m) => m.uid) });
+      await this._auditDecision('take-adopted', { takeName: take.takeName, decks: matched.map((m) => m.uid) }, 'daemon:adoption');
     }
     const owned = new Set();
     for (const take of inFlight) for (const d of take.decks) owned.add(strip(d.commandedClip ?? d.expectedFile));
     const orphans = recordings.filter((r) => !r.clipName || !owned.has(strip(r.clipName)));
     if (orphans.length > 0) {
       this.emit('fleet-event', { type: 'orphan-recording', decks: orphans.map((o) => o.uid), clipNames: orphans.map((o) => o.clipName) });
-      await this._auditDecision('orphan-recording', { decks: orphans.map((o) => o.uid), clipNames: orphans.map((o) => o.clipName) });
+      await this._auditDecision('orphan-recording', { decks: orphans.map((o) => o.uid), clipNames: orphans.map((o) => o.clipName) }, 'daemon:adoption');
     }
     if (adopted > 0) this._setFleetMode('RECORDING');
   }
@@ -1169,6 +1172,7 @@ export class FleetOrchestrator extends EventEmitter {
     const participants = this._participants();
     if (participants.length === 0) throw new Error('no decks in roster');
 
+    const gateT0 = Date.now();
     const gate = await this.runPreTakeGate({ participants, coldStart, override: overrideGates, fullGateGapMs });
     // Audit trail: every gate run persists its verdict — aborts included,
     // because "why did REC refuse" is the question the event answers after
@@ -1180,8 +1184,9 @@ export class FleetOrchestrator extends EventEmitter {
       reason: gate.reason ?? null,
       badDecks: gate.badDecks ?? [],
       degraded: gate.degraded ?? false,
+      durationMs: Date.now() - gateT0,
       context: { event, round, match, take },
-    });
+    }, opts?.actor ?? 'daemon');
     if (dryRun) {
       // Per-deck tiers (D-1): master vs slave vs spread, straight from the
       // gate — the probe answers "would REC roll, and which deck is bad"
@@ -1291,8 +1296,9 @@ export class FleetOrchestrator extends EventEmitter {
     return Number.isFinite(secs) ? secs : null;
   }
 
-  async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000 } = {}) {
+  async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000, actor = 'daemon' } = {}) {
     this._stopWatcher();
+    const stopT0 = Date.now();
     const sessions = [...this.sessions.values()]; // everyone — no solo filter (R-31)
     const results = new Map();
     for (const session of sessions) {
@@ -1327,7 +1333,7 @@ export class FleetOrchestrator extends EventEmitter {
       this.emit('fleet-event', { type: 'still-recording', uniqueIds: stillRecording });
       // Escalation is a decision: persist it too (task-22) — a WS-only alarm
       // vanishes the moment the last client disconnects.
-      await this._auditDecision('still-recording', { uniqueIds: stillRecording });
+      await this._auditDecision('still-recording', { uniqueIds: stillRecording, durationMs: Date.now() - stopT0 }, actor);
       // R-42 / T6.2: retries exhausted → alarm. Persisted like the flag, on
       // the deck cards as the visible STILL RECORDING state (snapshot).
       const failures = stillRecording.map((uid) => {
@@ -1337,7 +1343,7 @@ export class FleetOrchestrator extends EventEmitter {
       for (const f of failures) this._stopFailures.set(f.uniqueId, f);
       this.log.error('stop', `STILL RECORDING after ${attempts} stop attempts: ${stillRecording.join(', ')}`, { failures });
       this.emit('fleet-event', { type: 'stop-failure-alarm', uniqueIds: stillRecording, attempts, failures });
-      await this._auditDecision('stop-failure-alarm', { uniqueIds: stillRecording, attempts, failures });
+      await this._auditDecision('stop-failure-alarm', { uniqueIds: stillRecording, attempts, failures, durationMs: Date.now() - stopT0 }, actor);
     } else if (this._stopFailures.size > 0) {
       this._stopFailures.clear(); // a clean stop clears the visible alarm state
     }
@@ -1556,10 +1562,10 @@ export class FleetOrchestrator extends EventEmitter {
    * per deck). NOT automatic at boot: a reviewed position's readout is
    * intentional (plan §4.4).
    */
-  async restorePreviewFleet() {
+  async restorePreviewFleet({ actor = 'daemon' } = {}) {
     const restored = await this._restorePreview([...this.sessions.values()].map((s) => this._uid(s)));
     // Operator-explicit restore is a decision: persist + broadcast (task-22).
-    await this._auditDecision('preview-restored', { restored });
+    await this._auditDecision('preview-restored', { restored }, actor);
     this.emit('fleet-event', { type: 'preview-restored', restored });
     return restored;
   }
@@ -1627,7 +1633,7 @@ export class FleetOrchestrator extends EventEmitter {
           this._setFleetMode('IDLE');
           // The restore result rides in the decision record (task-22): the
           // watcher's restore is part of playback-end, not a separate call.
-          await this._auditDecision('playback-ended', { decks: states.map((s) => s.uniqueId), preview });
+          await this._auditDecision('playback-ended', { decks: states.map((s) => s.uniqueId), preview }, 'daemon:playback-watch');
           this.emit('fleet-event', { type: 'playback-ended', decks: states.map((s) => s.uniqueId), preview });
         }
       } catch (e) {

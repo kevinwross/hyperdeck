@@ -25,6 +25,7 @@ import path from 'node:path';
 import { attachWebSocketServer } from '../shared/ws-server.js';
 import { NOOP_LOGGER } from './log.js';
 import { buildSelectorTree } from '../shared/selector-model.js';
+import { readAuditRecords } from './audit-log.js';
 import { EventStore } from './event-store.js';
 import { tcToFrames, formatFrames } from '../shared/tc.js';
 
@@ -181,15 +182,15 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   // Command routes (M3+): clients submit intents; the orchestrator is the
   // single writer to decks (D-20). Auth/PIN (D-15, R-49) lands in M6.
   const fleetRoutes = {
-    '/api/fleet/record': (body) => orchestrator.recordAll(body),
-    '/api/fleet/stop': (body) => orchestrator.stopAll(body),
+    '/api/fleet/record': (body) => orchestrator.recordAll({ ...body, actor: 'rest' }),
+    '/api/fleet/stop': (body) => orchestrator.stopAll({ ...body, actor: 'rest' }),
     '/api/fleet/play': (body) => orchestrator.playTake(body),
     '/api/fleet/seek': (body) => orchestrator.seekFleet(body),
     '/api/fleet/load-tag': (body) => {
       // Tag-click load-ready (T4.2 / D-21): the orchestrator gates on
       // not-recording/playing and clamps into the take bounds (D-22).
       if (typeof body?.tagId !== 'string' || !body.tagId) throw new Error('tagId (string) required');
-      return orchestrator.loadTag(body.tagId);
+      return orchestrator.loadTag(body.tagId, { actor: 'rest' });
     },
     '/api/fleet/speed': (body) => {
       if (typeof body?.speedPct !== 'number') throw new Error('speedPct (number) required');
@@ -209,7 +210,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
     // Operator-explicit; never automatic at boot (review positions are
     // intentional). Restores through the daemon's own sessions — one
     // persistent socket per deck.
-    '/api/fleet/preview': () => orchestrator.restorePreviewFleet(),
+    '/api/fleet/preview': () => orchestrator.restorePreviewFleet({ actor: 'rest' }),
     // Debugging surface (task-12): seek dry-run — predicted per-deck
     // landings, clamps, and exclusions without issuing goto/play.
     '/api/seek-preview': (body) => orchestrator.seekPreview(body),
@@ -248,7 +249,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       if (req.method === 'POST' && pathname === '/api/tags') {
         requireTagManager(); // consistent refusal wording across tag routes
         const body = await readJsonBody(req);
-        return sendJson(res, 200, await orchestrator.captureTag(body));
+        return sendJson(res, 200, await orchestrator.captureTag({ ...body, actor: 'rest' }));
       }
       // Undo window restore (R-44/R-56): the token comes from DELETE below.
       if (req.method === 'POST' && pathname === '/api/tags/restore') {
@@ -317,7 +318,7 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           if (body?.matchId !== undefined && body?.matchId !== null && body?.matchId !== '') {
             return sendJson(res, 200, await orchestrator.fmsAdapter.onMatchStart(body));
           }
-          return sendJson(res, 200, await orchestrator.recordAll(body));
+          return sendJson(res, 200, await orchestrator.recordAll({ ...body, actor: 'fms' }));
         }
         return sendJson(res, 200, await orchestrator.fmsAdapter.onMatchStop(body));
       }
@@ -384,6 +385,22 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       // duration, ts for every recent request, so "did my click arrive and
       // what did it cost" answers without external tracing.
       if (pathname === '/api/audit') return sendJson(res, 200, { count: requestRing.length, requests: requestRing.slice() });
+      // R-51 export: the persisted decision log normalized to the audit
+      // record shape (ts, action, actor, durationMs, result, gate).
+      if (pathname === '/api/audit-log') {
+        if (!orchestrator.eventStore) throw new Error('audit log requires persistence (eventStore+eventId)');
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const ndjson = qs.get('format') === 'ndjson';
+        const records = await readAuditRecords(orchestrator.eventStore, orchestrator.eventId);
+        res.setHeader('Content-Disposition', `attachment; filename="hyperdeck-audit-log.${ndjson ? 'ndjson' : 'json'}"`);
+        if (ndjson) {
+          res.setHeader('Content-Type', 'application/x-ndjson');
+          res.end(records.map((r) => JSON.stringify(r)).join('\n') + (records.length > 0 ? '\n' : ''));
+        } else {
+          sendJson(res, 200, records);
+        }
+        return undefined;
+      }
       // Debugging surface: read-only gate probe — the pre-take gate verdict
       // and per-deck tiers without issuing record (a live POST would roll
       // whenever the gate passes).
