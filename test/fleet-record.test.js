@@ -229,6 +229,28 @@ test('re-verify repairs a stale degraded take and refuses in-flight takes (task-
   await orch.takeManager.settle();
 });
 
+test('readClipsFor shows both clip planes with per-clip map usability (task-7)', async (t) => {
+  const { orch, uids } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 8, take: 1 });
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+
+  const view = await orch.readClipsFor(uids[0]);
+  assert.equal(view.uniqueId, uids[0]);
+  assert.ok(view.fps > 0);
+  assert.ok(!Number.isNaN(Date.parse(view.ts)));
+  assert.ok(view.clips.some((c) => c.filePath === rec.take.decks[0].file), '/clips plane carries the take clip');
+  // /timelines/0 entries carry (inTimecode, timelineIn, frameCount), not
+  // filePath: match the take clip by its verified in-TC.
+  const entry = view.timeline.find((c) => c.inTimecode === rec.take.decks[0].startTc);
+  assert.ok(entry, 'timeline plane lists the take clip');
+  assert.equal(entry.usable, true, 'a fully published clip is map-usable');
+  assert.equal(view.mapBuildable, true);
+  assert.equal(view.mapReason, null);
+
+  await assert.rejects(orch.readClipsFor('no-such-deck'), /unknown deck/);
+});
+
 test('partial failure (b): a dead deck is flagged, healthy decks still roll, take degrades', async (t) => {
   const { fleet, orch, uids } = await bootOrchestrator(t);
 

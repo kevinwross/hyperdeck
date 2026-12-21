@@ -34,10 +34,10 @@ export class TcTimelineMap {
     this.fps = fps;
     this.entries = [];
     for (const c of Array.isArray(clips) ? clips : []) {
-      const inFrames = tcToFrames(c?.inTimecode, fps);
-      const timelineIn = Number(c?.timelineIn);
-      const frameCount = Number(c?.frameCount);
-      if (inFrames === null || !Number.isFinite(timelineIn) || !Number.isFinite(frameCount) || frameCount <= 0) continue;
+      if (!clipUsable(c, fps)) continue;
+      const inFrames = tcToFrames(c.inTimecode, fps);
+      const timelineIn = Number(c.timelineIn);
+      const frameCount = Number(c.frameCount);
       this.entries.push({
         inTimecode: c.inTimecode,
         inFrames,
@@ -110,4 +110,16 @@ export class TcTimelineMap {
   clamp(timelineFrames, minFrames = 0, maxFrames = Number.POSITIVE_INFINITY) {
     return Math.min(Math.max(timelineFrames, minFrames), maxFrames);
   }
+}
+
+/**
+ * True when a clip-table entry carries a usable (inTimecode, timelineIn,
+ * frameCount) triple — the constructor's own validity rule, exposed so
+ * external readers (the /api/decks/:id/clips route) cannot drift from it.
+ */
+export function clipUsable(clip, fps) {
+  const inFrames = tcToFrames(clip?.inTimecode, fps);
+  const timelineIn = Number(clip?.timelineIn);
+  const frameCount = Number(clip?.frameCount);
+  return inFrames !== null && Number.isFinite(timelineIn) && Number.isFinite(frameCount) && frameCount > 0;
 }

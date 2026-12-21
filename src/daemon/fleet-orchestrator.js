@@ -19,7 +19,7 @@ import { TcMonitor, HEALTH } from './tc-monitor.js';
 import { TakeManager, TAKE_STATUS } from './take-manager.js';
 import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
 import { deckClipName } from '../shared/naming.js';
-import { TcTimelineMap } from '../shared/position-map.js';
+import { TcTimelineMap, clipUsable } from '../shared/position-map.js';
 import { tcToFrames, formatFrames } from '../shared/tc.js';
 
 /** Per-deck ceiling for a fan-out command; the losing promise keeps running but is classified failed. */
@@ -605,6 +605,33 @@ export class FleetOrchestrator extends EventEmitter {
       deviceName: active.deviceName ?? null,
       workingsetIndex: Number.isInteger(active.workingsetIndex) ? active.workingsetIndex : null,
       volumeName,
+    };
+  }
+
+  /**
+   * Debugging surface (task-7): what the deck shows the daemon right now, on
+   * both planes — /clips (verify's matching table) and /timelines/0 (the
+   * timeline map's table) — with per-clip map usability on the timeline
+   * table, judged by the map's own predicate. Live, one read-only request
+   * per plane through the deck's own session; ts timestamps the answer.
+   * @param {string} uniqueId deck unique id
+   */
+  async readClipsFor(uniqueId) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    const fps = await session.getFps();
+    const clips = await this._readClips(uniqueId);
+    const table = await session.getTimeline();
+    const timeline = (Array.isArray(table) ? table : []).map((c) => ({ ...c, usable: clipUsable(c, fps) }));
+    const mapBuildable = timeline.some((c) => c.usable);
+    return {
+      uniqueId,
+      fps,
+      ts: new Date().toISOString(),
+      clips,
+      timeline,
+      mapBuildable,
+      mapReason: mapBuildable ? null : 'timeline table has no usable clips (TcTimelineMap would refuse)',
     };
   }
 

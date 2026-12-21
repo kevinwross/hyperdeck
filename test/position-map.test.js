@@ -1,7 +1,15 @@
 // T3.1 unit: clip-table TC↔timeline normalization math (pure, no deck contact).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TcTimelineMap } from '../src/shared/position-map.js';
+import { TcTimelineMap, clipUsable } from '../src/shared/position-map.js';
+
+test('clipUsable mirrors the map constructor validity rule (task-7)', () => {
+  assert.equal(clipUsable({ inTimecode: '00:00:01:00', timelineIn: 60, frameCount: 600 }, 60), true);
+  assert.equal(clipUsable({ inTimecode: 'not-a-tc', timelineIn: 60, frameCount: 600 }, 60), false);
+  assert.equal(clipUsable({ inTimecode: '00:00:01:00', timelineIn: undefined, frameCount: 600 }, 60), false);
+  assert.equal(clipUsable({ inTimecode: '00:00:01:00', timelineIn: 60, frameCount: 0 }, 60), false);
+  assert.equal(clipUsable(null, 60), false);
+});
 
 // Two clips on one deck's timeline:
 //   clip A: chain TC 00:00:10:00 .. 00:00:12:00 (120 fr) @ timeline 0

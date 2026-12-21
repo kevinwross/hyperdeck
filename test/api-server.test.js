@@ -198,3 +198,31 @@ test('GET /api/events tails the event store, scoped and validated (task-6)', asy
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error, /since/);
 });
+
+test('GET /api/decks/:id/clips answers both clip planes; unknown deck refuses (task-7)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const ok = await (await fetch(`${base}/api/decks/${encodeURIComponent(roster[0].uniqueId)}/clips`)).json();
+  assert.equal(ok.uniqueId, roster[0].uniqueId);
+  assert.ok(Array.isArray(ok.clips), '/clips plane present');
+  assert.ok(Array.isArray(ok.timeline), 'timeline plane present');
+  assert.equal(typeof ok.mapBuildable, 'boolean');
+  assert.ok(ok.timeline.every((c) => typeof c.usable === 'boolean'), 'per-clip usability flags');
+
+  const missing = await fetch(`${base}/api/decks/no-such-deck/clips`);
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /unknown deck/);
+});

@@ -397,6 +397,12 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           events,
         });
       }
+      // Debugging surface: what the deck shows the daemon right now, on both
+      // clip planes, with per-clip timeline-map usability.
+      const clipsRoute = /^\/api\/decks\/([^/]+)\/clips$/.exec(pathname);
+      if (clipsRoute && req.method === 'GET') {
+        return sendJson(res, 200, await orchestrator.readClipsFor(decodeURIComponent(clipsRoute[1])));
+      }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {
       // Command failures are answers, not crashes: 400 with the reason.
