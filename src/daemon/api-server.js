@@ -20,10 +20,13 @@
 // Bind address is explicit (R-49): default 127.0.0.1.
 import http from 'node:http';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { attachWebSocketServer } from '../shared/ws-server.js';
 import { NOOP_LOGGER } from './log.js';
 import { buildSelectorTree } from '../shared/selector-model.js';
+import { EventStore } from './event-store.js';
+import { tcToFrames, formatFrames } from '../shared/tc.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -523,6 +526,53 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           if (!Number.isInteger(n) || n < 1 || n > 200) throw new Error('n must be 1..200');
         }
         return sendJson(res, 200, { count: wsRing.length, pushes: wsRing.slice(-n) });
+      }
+      // Debugging surface (task-24): in-process sanity checks — a quick
+      // post-restart confirmation without running the test suite. Each check
+      // reports pass/fail with a detail line; failures name their own cause.
+      if (pathname === '/api/selftest') {
+        const checks = [];
+        const check = async (name, fn) => {
+          try {
+            const detail = await fn();
+            checks.push({ name, ok: true, detail: detail ?? null });
+          } catch (e) {
+            checks.push({ name, ok: false, error: e.message });
+          }
+        };
+        await check('event-store round-trip', async () => {
+          const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-selftest-'));
+          try {
+            const store = new EventStore({ dir });
+            const rec = await store.append('selftest', 'probe', { v: 1 });
+            const back = await store.readAll('selftest');
+            if (back.length !== 1 || back[0].payload.v !== 1) throw new Error('round-trip mismatch');
+            if (rec.seq !== 1) throw new Error(`seq not stamped (got ${rec.seq})`);
+            return `${back.length} record(s) survived append→read`;
+          } finally {
+            await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+          }
+        });
+        await check('tc parse/format round-trip', async () => {
+          const tc = '01:02:03:04';
+          const frames = tcToFrames(tc, 60);
+          if (frames === null) throw new Error('parse returned null');
+          const out = formatFrames(frames, 60);
+          if (out !== tc) throw new Error(`format mismatch: ${out}`);
+          return `${tc} → ${frames} fr → ${out}`;
+        });
+        await check('settings masking', async () => {
+          const masked = maskSettings({ fms: { key: 'secret-value' } });
+          if (masked.fms.key !== '••••••••') throw new Error('fms.key not masked');
+          return 'fms.key masked in responses';
+        });
+        await check('deck sessions connected', async () => {
+          const decks = orchestrator.snapshot().decks;
+          const down = decks.filter((d) => !d.connected).map((d) => d.name ?? d.uniqueId);
+          if (down.length > 0) throw new Error(`disconnected: ${down.join(', ')}`);
+          return `${decks.length} connected`;
+        });
+        return sendJson(res, 200, { ok: checks.every((c) => c.ok), checks });
       }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {

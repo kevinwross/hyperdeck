@@ -131,3 +131,22 @@ test('post-mortem dump lands under data/ when the daemon crashes (task-21)', asy
   assert.ok(Array.isArray(dump.eventIndex), 'the event index is in the dump');
   assert.ok(Array.isArray(dump.commands) && dump.commands.length === 1, 'deck command rings are in the dump');
 });
+
+test('GET /api/selftest runs the in-process sanity checks (task-24)', async (t) => {
+  const { startDaemon } = await import('../src/daemon/index.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-selftest-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const { NOOP_LOGGER } = await import('../src/daemon/log.js');
+  const daemon = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 2, dataDir: dir, logger: NOOP_LOGGER });
+  t.after(() => daemon.stop());
+  const base = `http://127.0.0.1:${daemon.addr.port}`;
+
+  const report = await (await fetch(`${base}/api/selftest`)).json();
+  assert.equal(report.ok, true, `all checks pass: ${JSON.stringify(report.checks)}`);
+  const names = report.checks.map((c) => c.name);
+  assert.ok(names.includes('event-store round-trip'));
+  assert.ok(names.includes('tc parse/format round-trip'));
+  assert.ok(names.includes('settings masking'));
+  assert.ok(names.includes('deck sessions connected'));
+  assert.ok(report.checks.every((c) => c.ok === true && typeof c.detail === 'string'));
+});
