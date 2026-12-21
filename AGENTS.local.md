@@ -26,7 +26,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 | Target | Architecture | Verified by | Notes (yours — preserved on update) |
 |---|---|---|---|
 | Windows | x64 | this dev machine (2026-12-08) | Dev machine is Windows x64; long paths >260 chars fail unless enabled. |
-| Linux | x64 | <ubuntu-latest in CI, or manual record> | Filename case is significant: ESM import specifiers must match on-disk case. |
+| Linux | x64 | WSL Ubuntu 26.04, Node 26.15.1 — 164/164 at cae82b2 (2026-12-21) | Filename case is significant: ESM import specifiers must match on-disk case. |
 | Linux (Raspberry Pi) | ARM64 | <manual: machine name, last verified revision> | **Confirmed host candidate (Kevin 2026-12-08).** v1 keeps zero native deps (JSONL persistence) so ARM64 runs the same code; verify Node ARM64 at deployment. |
 
 Target-specific notes:
