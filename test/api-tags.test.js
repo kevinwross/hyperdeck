@@ -187,3 +187,23 @@ test('tag routes on a persistence-less orchestrator refuse loudly', async (t) =>
   assert.equal(r.status, 400);
   assert.match((await r.json()).error, /persistence/);
 });
+
+test('GET /api/selector returns the rendered selector tree, match-scoped', async (t) => {
+  const { base, orchestrator } = await boot(t);
+  const participants = [...orchestrator.sessions.values()].map((s) => ({ uniqueId: orchestrator._uid(s), name: s.state.name }));
+  const take = await orchestrator.takeManager.createTake({
+    event: 'ev', round: 'r', match: 1, take: 1, participants, commandedDurationSec: 10,
+  });
+  take.status = 'verified'; // badge CURRENT on the tree (takeBadge contract)
+  await orchestrator.tagManager.capture({ take, absTc: '00:00:05:00', label: 'sel', source: 'review' });
+
+  const tree = await (await fetch(`${base}/api/selector?match=1`)).json();
+  assert.equal(tree.length, 1, 'one take node');
+  assert.equal(tree[0].take.takeName, take.takeName);
+  assert.equal(tree[0].badge, 'CURRENT');
+  assert.equal(tree[0].tags.length, 1);
+  assert.equal(tree[0].tags[0].label, 'sel');
+
+  const other = await (await fetch(`${base}/api/selector?match=2`)).json();
+  assert.deepEqual(other, [], 'other matches stay scoped out');
+});

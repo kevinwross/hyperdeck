@@ -22,6 +22,7 @@ import http from 'node:http';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { attachWebSocketServer } from '../shared/ws-server.js';
+import { buildSelectorTree } from '../shared/selector-model.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -345,6 +346,20 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
         const match = qs.get('match');
         return sendJson(res, 200, orchestrator.tagManager ? orchestrator.tagManager.list({ match: match || null }) : []);
+      }
+      // Debugging surface: the clip-selector tree exactly as the UI renders
+      // it — same shared selector-model the UI imports, so an external
+      // reader never diverges from what the screen shows. Match-scoped like
+      // /api/tags (R-20).
+      if (pathname === '/api/selector') {
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const match = qs.get('match');
+        const allTakes = orchestrator.takeManager ? [...orchestrator.takeManager.takes.values()] : [];
+        const takes = match === null || match === ''
+          ? allTakes
+          : allTakes.filter((t) => String(t.matchId ?? '') === String(match));
+        const tags = orchestrator.tagManager ? orchestrator.tagManager.list({ match: match || null }) : [];
+        return sendJson(res, 200, buildSelectorTree(takes, tags));
       }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {

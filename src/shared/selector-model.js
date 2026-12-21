@@ -1,6 +1,8 @@
 // selector-model — pure data logic for the clip-selector UI (T4.3), kept
 // project-shared so it is unit-testable without a browser. The UI imports it
-// (the src/ui → src/shared boundary); the daemon never touches it.
+// (the src/ui → src/shared boundary); the daemon imports it only to expose
+// the same tree read-only at GET /api/selector, so external readers never
+// diverge from the rendered screen. No deck access from this module.
 //
 // Tree contract: takes newest-first (startedAt desc), each with its tags in
 // newest-first order (absolute TC desc, Kevin 2026-12-09); tags whose take is
