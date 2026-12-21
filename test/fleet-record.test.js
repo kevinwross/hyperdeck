@@ -579,3 +579,29 @@ test('startup recovery adopts an in-progress recording and finishes it (T6.1)', 
   assert.ok([TAKE_STATUS.VERIFIED, TAKE_STATUS.DEGRADED].includes(take.status));
   await b.stop();
 });
+
+test('low-space alert edge-triggers per deck+disk and clears (T6.4 partial)', async (t) => {
+  const { orch, uids } = await bootOrchestrator(t, { decks: 2 });
+  const events = [];
+  orch.on('fleet-event', (e) => events.push(e));
+  const session = orch.sessions.get(uids[0]);
+  session.state.media = {
+    workingset: [{ activeDisk: true, clipCount: 1, deviceName: 'sd1', index: 0, remainingRecordTime: 300, remainingSpace: 1e9, totalSpace: 2e9 }],
+    activeIndex: 0, source: 'test',
+  };
+
+  await orch._checkLowSpace();
+  const low = events.filter((e) => e.type === 'low-space');
+  assert.equal(low.length, 1, 'one alert per deck+disk');
+  assert.equal(low[0].uniqueId, uids[0]);
+  assert.equal(low[0].remainingRecordTimeSec, 300);
+
+  await orch._checkLowSpace();
+  assert.equal(events.filter((e) => e.type === 'low-space').length, 1, 'edge-triggered: no repeat while low');
+
+  session.state.media.workingset[0].remainingRecordTime = 3600;
+  await orch._checkLowSpace();
+  assert.ok(events.some((e) => e.type === 'space-ok' && e.uniqueId === uids[0]), 'clearing fires space-ok once');
+  await orch._checkLowSpace();
+  assert.equal(events.filter((e) => e.type === 'space-ok').length, 1, 'space-ok is edge-triggered too');
+});

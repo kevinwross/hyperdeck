@@ -32,6 +32,11 @@ const FULL_GATE_GAP_MS = 4000;
 const DECK_CONTROL_ACTIONS = ['record', 'stop', 'play', 'jog', 'seek'];
 /** Label of the automatic tag every fleet recording opens with (clip-selector convenience). */
 const START_TAG_LABEL = 'Start';
+/** Low-space alert threshold (T6.4 / R-48): remaining record time below this
+ *  many seconds edge-triggers a low-space alert per deck+disk (clears with
+ *  space-ok). The fill gauges show how full a disk is; this shows how long
+ *  it can still record — the operational number for a disk swap. */
+const LOW_SPACE_REMAINING_SEC = 600;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -70,6 +75,8 @@ export class FleetOrchestrator extends EventEmitter {
     // Fire-and-forget tag backfills (event-store writes): tracked so stop()
     // settles them before teardown — a dangling append races cleanup.
     this._backfills = new Set();
+    this._lowSpace = new Set(); // edge-trigger keys (uid/device) for low-space alerts
+    this._storageWatch = null;
     if (eventStore) {
       if (!eventId) throw new Error('eventStore requires an eventId');
       this.eventStore = eventStore;
@@ -853,6 +860,7 @@ export class FleetOrchestrator extends EventEmitter {
     }
     this.monitor.start();
     await this._adoptInFlight();
+    this._startStorageWatch();
     this._startAutoStopTimer();
     this.emit('started', results);
     return results;
@@ -1479,6 +1487,46 @@ export class FleetOrchestrator extends EventEmitter {
     this._watcher.unref?.();
   }
 
+  /** Low-space watch (T6.4 / R-48): poll the decks' storage telemetry on a
+   *  slow cadence and edge-trigger alerts; the 5 s poller in deck-session
+   *  keeps state.media fresh, this reads it. */
+  _startStorageWatch() {
+    if (this._storageWatch) return;
+    this._storageWatch = setInterval(() => {
+      this._checkLowSpace().catch(() => {}); // a bad read never kills the watch
+    }, 15000);
+    this._storageWatch.unref?.();
+  }
+
+  _stopStorageWatch() {
+    if (this._storageWatch) clearInterval(this._storageWatch);
+    this._storageWatch = null;
+  }
+
+  /** Edge-triggered low-space alerting: one low-space per deck+disk until it
+   *  clears, then one space-ok. Numbers ride in the event for the manual. */
+  async _checkLowSpace() {
+    for (const session of this.sessions.values()) {
+      const uid = this._uid(session);
+      const media = session.state.media;
+      const entries = Array.isArray(media?.workingset) ? media.workingset.filter(Boolean) : [];
+      for (const e of entries) {
+        const key = `${uid}/${e.deviceName ?? e.index}`;
+        const secs = e.remainingRecordTime;
+        const low = Number.isFinite(secs) && secs < LOW_SPACE_REMAINING_SEC;
+        if (low && !this._lowSpace.has(key)) {
+          this._lowSpace.add(key);
+          this.emit('fleet-event', {
+            type: 'low-space', uniqueId: uid, device: e.deviceName ?? null, index: e.index ?? null,
+            remainingRecordTimeSec: secs,
+          });
+        } else if (!low && this._lowSpace.delete(key)) {
+          this.emit('fleet-event', { type: 'space-ok', uniqueId: uid, device: e.deviceName ?? null, index: e.index ?? null });
+        }
+      }
+    }
+  }
+
   _stopWatcher() {
     if (this._watcher) {
       clearInterval(this._watcher);
@@ -1491,6 +1539,7 @@ export class FleetOrchestrator extends EventEmitter {
   async stop() {
     this._stopAutoStopTimer();
     this._stopWatcher();
+    this._stopStorageWatch();
     this.monitor.stop();
     await Promise.all([...this.sessions.values()].map((s) => s.close()));
     await this.takeManager?.settle();

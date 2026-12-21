@@ -52,6 +52,7 @@ curl -s 'localhost:8383/api/events?since=0' | jq '[.events[] | select(.type=="ga
 | `GET /api/decks/:id/commands?limit=N` | What did the deck actually answer? Bounded ring of recent commands on both planes with latency, ok/error, reply summary or HTTP status. |
 | `POST /api/decks/:id/probe` `{command}` | A read-only question about the deck right now — whitelisted: `transport info`, `slot info`, `configuration`, `display timecode`. Anything else refuses; runs through the daemon's single-writer socket (no pausing the daemon, no second socket). |
 | `GET /api/decks/:id/clips` | What clips does deck X see, on both planes (`/clips` as verify matches it, `/timelines/0` as the map sees it), with per-clip map usability and `mapBuildable`. |
+| WS `low-space` / `space-ok` | Edge-triggered capacity alerts (T6.4/R-48): remaining record time under 600 s per deck+disk fires `low-space` with the number; clearing fires `space-ok`. The fill gauges show how full a disk is; this is how long it can still record — the disk-swap number. |
 
 ```sh
 curl -s localhost:8383/api/monitor | jq '.current.decks[] | {uniqueId, health, driftPpm, lastSampleAgeMs}'
