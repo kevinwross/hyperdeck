@@ -387,7 +387,18 @@ function fleetJogCommit(offsetFrames) {
 function syncFleetShuttleDisplay() {
   const s = cachedState;
   if (!s || fleetShuttleDragging) return;
-  if (s.fleetMode !== 'READY' && s.fleetMode !== 'PLAYING') return;
+  if (s.fleetMode !== 'READY' && s.fleetMode !== 'PLAYING') {
+    // IDLE with nothing loaded: the shuttle is idle. Reset the readout so a
+    // finished playback never leaves a stale 100% parked on the control
+    // (the deck sits positioned at the take end; the readout tracks the
+    // LOADED position, and there is none once playback ends).
+    if (!s.loaded) {
+      fleetShuttleTrack.querySelector('.fillbar').style.width = '0%';
+      fleetShuttleTrack.querySelector('.handle').style.left = '0%';
+      fleetShuttleVal.textContent = '0%';
+    }
+    return;
+  }
   const t = playableTake();
   const fps = masterFps();
   if (!t?.startTc || !t.durationFrames || !fps) return;

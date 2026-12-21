@@ -89,8 +89,10 @@ expands it; the arrow toggles expansion. A take with no tags shows a
 
 ## Cosmetic / unverified
 
-- Shuttle readout has sat at 100% after bounded playback on runs 2–4 (0% on
-  run 1). Unverified cosmetic; not chased.
+- Shuttle readout (fixed 2026-12-21): tracks the loaded position during
+  READY/PLAYING and resets to 0% at IDLE with nothing loaded — a finished
+  playback no longer leaves a stale 100% parked on the control (runs 2–4
+  symptom). DOM behavior is manual verification (no browser automation).
 - The Start tag's offset vs the verified startTC jitters by a few tens of
   frames (master display TC at roll-confirm vs readback start); D-22 clamps
   load targets, so the jitter is harmless.
