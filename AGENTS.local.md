@@ -14,7 +14,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Definition of done
 
-- [x] Tests pass: `node --test test/` (164 tests as of 2026-12-21; keep green each milestone)
+- [x] Tests pass: `npm test` (164 tests as of 2026-12-21; keep green each milestone)
 - [ ] Lint/type checks: none configured yet (add when tooling lands)
 - [ ] Documentation updated for any change to behavior, configuration, or public interface (plan / architecture / findings in the same change)
 - [ ] Bench-touching probes run read-only-clean (e.g. `node probes/tc-compare.js`)
@@ -43,7 +43,7 @@ Target-specific notes:
 
 ## Environment
 
-**Build entry point.** `npm test` (= `node --test test/`) for checks; `npm run simulate` (= `node src/daemon/index.js --simulate`) boots the daemon with the in-process fake fleet. Probes still run directly: `node probes/<script>.js`. No compile step (pure JS).
+**Build entry point.** `npm test` (= `node --test test/*.test.js`; the glob is shell-expanded on Linux and runner-globbed on Windows — a bare directory argument does NOT expand on Linux Node 22) for checks; `npm run simulate` (= `node src/daemon/index.js --simulate`) boots the daemon with the in-process fake fleet. Probes still run directly: `node probes/<script>.js`. No compile step (pure JS).
 **Doctor.** `node --version` (no compiled toolchain; pure JS). Runtime readiness check.
 **Toolchain.** Node.js v26.13.1, resolved as the machine-default `node` (verified by running probes this session). No compiler required.
 **Verified on** the Windows dev machine at 2026-12-08: `node probes/tc-compare.js 12 5000 60` → ran clean.

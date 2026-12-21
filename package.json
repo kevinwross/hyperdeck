@@ -10,6 +10,6 @@
   "scripts": {
     "start": "node src/daemon/index.js",
     "simulate": "node src/daemon/index.js --simulate",
-    "test": "node --test test/"
+    "test": "node --test test/*.test.js"
   }
 }
