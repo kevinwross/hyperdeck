@@ -280,3 +280,43 @@ test('GET /api/decks/:id/session returns the connect record; unknown deck refuse
   assert.equal(missing.status, 400);
   assert.match((await missing.json()).error, /unknown deck/);
 });
+
+test('GET /api/ws-replay returns the recent WS push ring (task-11)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws`);
+  t.after(() => { if (ws.readyState < WebSocket.CLOSING) ws.close(); });
+  const msgs = [];
+  ws.addEventListener('message', (ev) => msgs.push(JSON.parse(ev.data)));
+  await waitFor(() => ws.readyState === WebSocket.OPEN);
+  await waitFor(() => msgs.some((m) => m.type === 'state'));
+
+  // A deterministic deck-state push: setSolo emits one.
+  orchestrator.setSolo(roster[0].uniqueId, true);
+  await waitFor(() => msgs.some((m) => m.type === 'deck-state'), { timeout: 5000 });
+
+  const ring = await (await fetch(`${base}/api/ws-replay?n=10`)).json();
+  assert.ok(ring.pushes.length >= 2, 'the connect snapshot and the deck-state push are in the ring');
+  const types = ring.pushes.map((p) => p.head.type);
+  assert.ok(types.includes('state') && types.includes('deck-state'));
+  const stateHead = ring.pushes.find((p) => p.head.type === 'state').head;
+  assert.equal(typeof stateHead.seq, 'number', 'state pushes summarize with the snapshot seq');
+  assert.ok(Array.isArray(stateHead.decks) && stateHead.decks.length === 2);
+
+  const bad = await fetch(`${base}/api/ws-replay?n=0`);
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /n must be/);
+});

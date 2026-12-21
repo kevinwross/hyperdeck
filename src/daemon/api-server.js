@@ -74,6 +74,9 @@ const RESTART_KEYS = ['decks', 'eventId', 'tcMasterDeckId', 'fileListReferenceDe
 /** Bounded ring of recent HTTP requests (debugging surface): one hook on
  *  res 'finish' covers every response path (JSON, static, errors). */
 const REQUEST_RING_MAX = 500;
+/** Bounded ring of recent WS pushes (debugging surface): "event arrived,
+ *  selector did not move" needs to know what actually went out. */
+const WS_RING_MAX = 200;
 
 function validateSettingsPatch(patch) {
   for (const [k, v] of Object.entries(patch)) {
@@ -105,6 +108,24 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   const sharedRoot = path.resolve(sharedDir || path.resolve(uiDir, '..', 'shared'));
   const wsClients = new Set();
   const requestRing = [];
+  const wsRing = [];
+  /** Ring head for a push: state snapshots summarize (big and repetitive);
+   *  every other message is small and rides whole. */
+  const wsRingEntry = (msg) => {
+    if (msg && msg.type === 'state' && msg.state) {
+      return {
+        type: 'state',
+        seq: msg.state.daemon?.seq ?? null,
+        fleetMode: msg.state.fleetMode ?? null,
+        decks: (msg.state.decks ?? []).map((d) => ({ uniqueId: d.uniqueId, status: d.status, connected: d.connected })),
+      };
+    }
+    return msg;
+  };
+  const pushWsRing = (msg) => {
+    wsRing.push({ at: new Date().toISOString(), head: wsRingEntry(msg) });
+    if (wsRing.length > WS_RING_MAX) wsRing.splice(0, wsRing.length - WS_RING_MAX);
+  };
 
   // Process-level facts about THIS daemon instance, merged into every state
   // assembly (HTTP /api/state and the WS pushes share one assembler): the
@@ -444,6 +465,19 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
           passes: monitor.sampleHistory(limit),
         });
       }
+      // Debugging surface: recent WS pushes — what the daemon actually sent,
+      // so a client that missed (or mishandled) an event is debuggable
+      // without a second listener.
+      if (pathname === '/api/ws-replay') {
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const nRaw = qs.get('n');
+        let n = 50;
+        if (nRaw !== null && nRaw !== '') {
+          n = Number(nRaw);
+          if (!Number.isInteger(n) || n < 1 || n > 200) throw new Error('n must be 1..200');
+        }
+        return sendJson(res, 200, { count: wsRing.length, pushes: wsRing.slice(-n) });
+      }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {
       // Command failures are answers, not crashes: 400 with the reason.
@@ -506,13 +540,16 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   attachWebSocketServer(server, '/ws', {
     onConnection: (conn) => {
       wsClients.add(conn);
-      conn.send({ type: 'state', state: stateSnapshot() });
+      const msg = { type: 'state', state: stateSnapshot() };
+      pushWsRing(msg);
+      conn.send(msg);
       conn.on('close', () => wsClients.delete(conn));
       conn.on('message', () => { /* M1: push channel only */ });
     },
   });
 
   const broadcast = (msg) => {
+    pushWsRing(msg);
     for (const client of wsClients) client.send(msg);
   };
   const onDeckState = (deck) => broadcast({ type: 'deck-state', deck });
