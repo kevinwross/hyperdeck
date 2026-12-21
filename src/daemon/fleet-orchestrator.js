@@ -643,6 +643,49 @@ export class FleetOrchestrator extends EventEmitter {
   }
 
   /**
+   * Seek dry-run (task-12): per-deck timeline landing for a TC WITHOUT
+   * issuing goto/play — the map each deck would build, the timeline frame
+   * the TC lands on, whether the target clamps outside the clip table
+   * (D-22), and which decks a real seek would exclude (map build failure or
+   * unreadable TC). Predicts load/seek outcomes before committing to them.
+   * @param {{tc?: string, deckIds?: string[]|null}} opts
+   */
+  async seekPreview({ tc = null, deckIds = null } = {}) {
+    if (typeof tc !== 'string' || !tc) throw new Error('seek-preview requires a tc string');
+    const sessions = deckIds
+      ? [...this.sessions.values()].filter((s) => deckIds.includes(this._uid(s)))
+      : this._participants();
+    if (sessions.length === 0) throw new Error('seek-preview: no decks to preview');
+    const decks = [];
+    const excluded = [];
+    for (const session of sessions) {
+      const uid = this._uid(session);
+      const name = session.state.name;
+      try {
+        const map = await this._buildMap(session);
+        const frames = tcToFrames(tc, map.fps);
+        if (frames === null) {
+          excluded.push({ uniqueId: uid, name, reason: 'TC unreadable at the deck rate' });
+          continue;
+        }
+        const b = map.bounds();
+        const lo = tcToFrames(b.minTc, map.fps);
+        const hi = tcToFrames(b.maxTc, map.fps);
+        decks.push({
+          uniqueId: uid,
+          name,
+          fps: map.fps,
+          timeline: map.toTimeline(tc),
+          clamped: frames < lo || frames > hi,
+        });
+      } catch (e) {
+        excluded.push({ uniqueId: uid, name, reason: e.message });
+      }
+    }
+    return { tc, decks, excluded };
+  }
+
+  /**
    * Participants of a fleet command: every deck except solo ones (R-28).
    * Auto-fleet rejoin runs at each synchronizing action's call site
    * (record/seek/play — async, so not here); fleet STOP must never filter

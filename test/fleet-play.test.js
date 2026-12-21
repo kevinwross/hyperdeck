@@ -200,3 +200,29 @@ test('R-32: a solo deck playing stops at its clip end and does not advance', asy
     'position must remain at the clip-1 boundary');
   void fleet;
 });
+
+test('seek-preview predicts landings, clamps, and exclusions without touching decks (task-12)', async (t) => {
+  const { orch } = await boot(t, { decks: 2 });
+  const take = await makeTake(orch);
+  assert.ok(take.startTc, 'verified take carries startTc');
+
+  // At the take start: every deck predicts a landing inside its table.
+  const view = await orch.seekPreview({ tc: take.startTc });
+  assert.equal(view.decks.length, 2);
+  assert.ok(view.decks.every((d) => Number.isFinite(d.timeline)), 'every deck predicts a landing');
+  assert.ok(view.decks.every((d) => d.clamped === false), 'inside the table, no clamp');
+  assert.equal(view.excluded.length, 0);
+
+  // Before the first clip: the D-22 clamp is predicted, not discovered.
+  const early = await orch.seekPreview({ tc: '00:00:00:00' });
+  assert.ok(early.decks.every((d) => d.clamped === true), 'a pre-table target clamps');
+
+  // Garbage TC: every deck excluded with a loud reason, nothing predicted.
+  const bad = await orch.seekPreview({ tc: 'not-a-tc' });
+  assert.equal(bad.decks.length, 0);
+  assert.equal(bad.excluded.length, 2);
+  assert.match(bad.excluded[0].reason, /unreadable/i);
+
+  // No deck command: the fleet never left IDLE.
+  assert.equal(orch.fleetMode, 'IDLE');
+});

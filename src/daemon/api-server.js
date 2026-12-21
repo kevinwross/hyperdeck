@@ -206,6 +206,9 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
     // intentional). Restores through the daemon's own sessions — one
     // persistent socket per deck.
     '/api/fleet/preview': () => orchestrator.restorePreviewFleet(),
+    // Debugging surface (task-12): seek dry-run — predicted per-deck
+    // landings, clamps, and exclusions without issuing goto/play.
+    '/api/seek-preview': (body) => orchestrator.seekPreview(body),
   };
 
   /** Tags require persistence (eventStore+eventId); loud at the boundary. */
