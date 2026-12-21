@@ -10,6 +10,7 @@ import { promises as fs } from 'node:fs';
 import { execSync } from 'node:child_process';
 import os from 'node:os';
 import { startFakeFleet } from '../../tools/fake-deck-server.js';
+import { readFixture } from '../../tools/fixture.js';
 import { FleetOrchestrator } from './fleet-orchestrator.js';
 import { FmsAdapter } from './fms-adapter.js';
 import { createApiServer } from './api-server.js';
@@ -40,19 +41,29 @@ function readGitSha() {
  *   faults (simulate only, task-18): fake-deck fault injection
  *   {slowMs, refuseRecord, unconfirmedRecord} applied to every fake deck at
  *   boot — policy (b) and gate paths rehearse without hardware.
+ *   fixture (simulate only, task-19): path to a fixture bundle (tools/
+ *   fixture.js) — its events replay into the ephemeral store, its settings
+ *   seed the profile, its faults seed the fake fleet: field states reproduce
+ *   in tests and sim instead of being re-created on the bench.
  * @returns {Promise<{api: object, orchestrator: FleetOrchestrator,
  *   fakeFleet: object|null, settingsStore: SettingsStore, eventStore: EventStore,
  *   stop: () => Promise<void>}>}
  */
 export async function startDaemon(opts = {}) {
   const mode = opts.mode === 'armed' ? 'armed' : 'simulate';
+  if (opts.fixture && mode !== 'simulate') {
+    throw new Error('fixtures load in simulate mode only (armed reads the live settings and event store)');
+  }
+  const fixture = opts.fixture ? await readFixture(opts.fixture) : null;
   const host = opts.host || '127.0.0.1';
   const apiPort = opts.apiPort ?? 8383;
   const dataDir = opts.dataDir || path.join(REPO_ROOT, 'data');
   const settingsStore = new SettingsStore({ file: path.join(dataDir, 'settings.json') });
   // Settings: armed reads the authoritative file; simulate uses the passed
   // settings or the defaults (simulate must not pollute real configuration).
-  const settings = opts.settings || (mode === 'armed' ? await settingsStore.load() : structuredClone(DEFAULT_SETTINGS));
+  const settings = fixture
+    ? { ...structuredClone(DEFAULT_SETTINGS), ...fixture.settings }
+    : (opts.settings || (mode === 'armed' ? await settingsStore.load() : structuredClone(DEFAULT_SETTINGS)));
 
   let fakeFleet = null;
   let roster;
@@ -60,7 +71,7 @@ export async function startDaemon(opts = {}) {
     // Ephemeral roster pointing at in-process fake decks; the settings file
     // is not touched (simulate must not pollute real configuration).
     const deckCount = opts.decks ?? 4;
-    fakeFleet = await startFakeFleet({ decks: deckCount, host: '127.0.0.1', faults: opts.faults ?? null });
+    fakeFleet = await startFakeFleet({ decks: deckCount, host: '127.0.0.1', faults: fixture?.faults ?? opts.faults ?? null });
     roster = fakeFleet.decks.map((d) => ({
       uniqueId: d.uniqueId,
       name: d.name,
@@ -92,7 +103,7 @@ export async function startDaemon(opts = {}) {
   // dry run never writes data/; armed persists under the data dir (R-43).
   let simulateTmpRoot = null;
   let eventDir;
-  let eventId = settings.eventId;
+  let eventId = fixture ? fixture.eventId : settings.eventId;
   if (mode === 'simulate') {
     simulateTmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-sim-'));
     eventDir = path.join(simulateTmpRoot, 'events');
@@ -101,6 +112,12 @@ export async function startDaemon(opts = {}) {
     eventDir = path.join(dataDir, 'events');
   }
   const eventStore = new EventStore({ dir: eventDir });
+  // Fixture replay (task-19): the bundle's events re-enter the ephemeral
+  // store in order (append re-stamps seq 1..N), so startup recovery sees the
+  // field state exactly as dumped.
+  if (fixture) {
+    for (const e of fixture.events) await eventStore.append(eventId, e.type, e.payload);
+  }
 
   const orchestrator = new FleetOrchestrator({
     roster, mode, eventStore, eventId, settings,
@@ -170,6 +187,7 @@ if (isMain) {
       decks: arg('decks') ? parseInt(arg('decks'), 10) : undefined,
       dataDir: arg('data-dir'),
       faults: arg('faults') ? JSON.parse(arg('faults')) : undefined,
+      fixture: arg('fixture'),
     });
     console.log(`hyperdeck daemon [${mode}] listening on http://${daemon.addr.host}:${daemon.addr.port}`);
     for (const r of daemon.connectResults) {

@@ -14,6 +14,8 @@ import path from 'node:path';
 import { startFakeFleet } from '../tools/fake-deck-server.js';
 import { FleetOrchestrator } from '../src/daemon/fleet-orchestrator.js';
 import { EventStore } from '../src/daemon/event-store.js';
+import { startDaemon } from '../src/daemon/index.js';
+import { dumpFixture } from '../tools/fixture.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -28,6 +30,47 @@ async function waitFor(fn, { timeout = 10000, interval = 50 } = {}) {
 }
 
 const settings = { eventName: 'ev', roundPrefix: 'r', matchNumber: 1, autoStopDurationSec: 0 };
+
+test('fixture dump/load reproduces field state: takes, tags, and take seeding (task-19)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-fixture-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  // Session A: roll a real take, settle it, dump the bundle.
+  const a = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 2, dataDir: path.join(dir, 'a') });
+  const rec = await a.orchestrator.recordAll({ event: 'ev', round: 'r', match: 1, take: 1, commandedDurationSec: 0.5 });
+  assert.equal(rec.ok, true);
+  await a.orchestrator.stopAll({ verifyDelayMs: 50 });
+  await a.orchestrator.takeManager.settle();
+  const takeName = rec.take.takeName;
+  const takeA = a.orchestrator.takeManager.takes.get(takeName);
+  // Settings carry the match context so session B seeds past the replayed
+  // take (take-seed contract) rather than reusing ev_r_1_1.
+  const dump = await dumpFixture({
+    eventStore: a.eventStore,
+    eventId: a.orchestrator.eventId,
+    settings: { eventName: 'ev', roundPrefix: 'r', matchNumber: 1, autoStopDurationSec: 0 },
+    file: path.join(dir, 'fixture.json'),
+  });
+  assert.ok(dump.records >= 4, 'the bundle carries the take/tag/gate events');
+  await a.stop();
+
+  // Session B boots from the fixture: state replays, seeding works.
+  const b = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 2, dataDir: path.join(dir, 'b'), fixture: path.join(dir, 'fixture.json') });
+  t.after(() => b.stop());
+  const takeB = b.orchestrator.takeManager.takes.get(takeName);
+  assert.ok(takeB, 'the recorded take replays from the fixture');
+  assert.equal(takeB.status, takeA.status);
+  assert.equal(takeB.startTc, takeA.startTc);
+  assert.ok(
+    b.orchestrator.tagManager.list({}).some((tag) => tag.label === 'Start'),
+    'the automatic Start tag replays too'
+  );
+  // Take numbering seeds past the replayed take (the take-seed contract).
+  const rec2 = await b.orchestrator.recordAll({ event: 'ev', round: 'r', match: 1 });
+  assert.ok(rec2.take.takeName.endsWith('_2'), `seeding continues past the fixture take (got ${rec2.take.takeName})`);
+  await b.orchestrator.stopAll({ verifyDelayMs: 50 });
+  await b.orchestrator.takeManager.settle();
+});
 
 test('a restarted daemon seeds the take counter past persisted take names', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-seed-'));

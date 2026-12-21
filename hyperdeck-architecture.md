@@ -220,7 +220,7 @@ hyperdeck/
 
 - `node:test` unit tests: TC math, naming (incl. strip), state machines, gate/tier logic, normalization.
 - `fake-deck-server` for fan-out, 8–12-deck scale, and failure injection without the bench: per-deck runtime `setFaults({slowMs, refuseRecord, unconfirmedRecord})` plus boot-level `faults` (simulate `--faults` JSON / `startDaemon({faults})`); freeze/offset/drop hooks cover TC and link faults.
-- `simulate` mode for UI training/demo with a mock fleet.
+- `simulate` mode for UI training/demo with a mock fleet; fixture bundles (`tools/fixture.js`, `--fixture` / `startDaemon({fixture})`) replay an event log + settings + faults so field states reproduce in tests and sim instead of being re-created on hardware.
 - Rehearsal checklist + the E-register (plan §6.1) gate all hardware work; E-1 (stopped-deck output) and E-6 (record-start budget) are P0 before more UI is built on assumptions.
 
 ---
