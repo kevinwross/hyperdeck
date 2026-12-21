@@ -18,7 +18,7 @@ import { DeckSession } from './deck-session.js';
 import { TcMonitor, HEALTH } from './tc-monitor.js';
 import { TakeManager, TAKE_STATUS } from './take-manager.js';
 import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
-import { deckClipName } from '../shared/naming.js';
+import { deckClipName, mac4FromUniqueId } from '../shared/naming.js';
 import { TcTimelineMap, clipUsable } from '../shared/position-map.js';
 import { tcToFrames, formatFrames } from '../shared/tc.js';
 import { NOOP_LOGGER } from './log.js';
@@ -49,6 +49,17 @@ const STOP_RETRY_ATTEMPTS = 2;
  *  findings §9). The 600 s remaining-time alert (storage watch) warns
  *  earlier; this is the block. */
 const RECORD_START_MIN_REMAINING_SEC = 120;
+/** Fleet configuration profile — the R-46 audit baseline (bench-verified
+ *  2026-12-09 on fw 9.0.2). The audit compares against this and nothing
+ *  else; writes stay on the R-46 never-do side of the line. */
+const FLEET_PROFILE = Object.freeze({
+  fileFormat: 'H.264Medium',
+  videoInput: 'SDI',
+  timecodeOutput: 'clip',
+  timecodePreference: 'default',
+  appendTimestamp: 'false',
+  recordTrigger: 'none',
+});
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -73,6 +84,7 @@ export class FleetOrchestrator extends EventEmitter {
     this.fleetMode = 'IDLE'; // fleet state machine (architecture §3)
     this.tcMasterDeckId = tcMasterDeckId;
     this.sessions = new Map(); // key: roster uniqueId (pre-discovery) → DeckSession
+    this.roster = roster; // retained for audits: declared per-deck intent (tcInput)
     for (const entry of roster) {
       const session = new DeckSession(entry);
       this.sessions.set(entry.uniqueId || entry.name || `${entry.host}:${entry.ethPort}`, session);
@@ -1294,6 +1306,77 @@ export class FleetOrchestrator extends EventEmitter {
     const entry = ws.find((e) => e && e.activeDisk) ?? ws[0] ?? null;
     const secs = entry?.remainingRecordTime;
     return Number.isFinite(secs) ? secs : null;
+  }
+
+  /**
+   * Fleet conformance audit (R-46): read each deck's `configuration` and
+   * compare it against the fleet profile — read-only, never automatic: the
+   * report is the deliverable and every write path stays behind the R-46
+   * never-do list. Per-deck expected TC input: the roster's declared
+   * `tcInput` when present, else the TC role default (master internal,
+   * chain slaves external); a mismatch fails until the intent is declared.
+   * The deckid confirm: the unique id IS the deck MAC in hex form and the
+   * clip-name mac4 suffix derives from it (naming.js).
+   * @param {{profile?: object}} [opts] profile override (tests)
+   * @returns {Promise<{pass: boolean, decks: object[]}>}
+   */
+  async conformanceAudit(opts = {}) {
+    const profile = opts.profile ?? FLEET_PROFILE;
+    const decks = [];
+    for (const session of this.sessions.values()) {
+      const uid = this._uid(session);
+      const entry = { uniqueId: uid, name: session.state.name ?? null, checks: [], notes: [], pass: true };
+      let cfg = null;
+      try {
+        cfg = await session.getConfiguration();
+      } catch (e) {
+        entry.pass = false;
+        entry.checks.push({ field: 'configuration', expected: 'readable', actual: `unreadable: ${e.message}`, ok: false });
+      }
+      if (cfg) {
+        const expected = this._expectedTcInput(uid);
+        const pinned = [
+          ['file format', profile.fileFormat, cfg['file format']],
+          ['video input', profile.videoInput, cfg['video input']],
+          ['timecode output', profile.timecodeOutput, cfg['timecode output']],
+          ['timecode preference', profile.timecodePreference, cfg['timecode preference']],
+          ['timecode input', expected.value, cfg['timecode input']],
+        ];
+        for (const [field, want, got] of pinned) {
+          const ok = got === want;
+          entry.checks.push({ field, expected: want, actual: got ?? null, ok });
+          if (!ok) entry.pass = false;
+        }
+        // Fields the profile pins only when the deck reports them (fakes and
+        // older firmware omit some; absence is not a mismatch).
+        for (const field of ['append timestamp', 'record trigger']) {
+          const want = profile[field === 'append timestamp' ? 'appendTimestamp' : 'recordTrigger'];
+          if (cfg[field] !== undefined && want !== undefined && cfg[field] !== want) {
+            entry.checks.push({ field, expected: want, actual: cfg[field], ok: false });
+            entry.pass = false;
+          }
+        }
+        if (pinned[4] && !pinned[4].ok && !expected.declared) {
+          entry.notes.push('TC input intent undeclared or mismatched: declare tcInput in settings decks[] to pin it');
+        }
+      }
+      // The deckid confirm: unique id carries the deck MAC — bare 12 hex
+      // digits on real decks, colon-separated on the fake fleet; both are
+      // MAC form and mac4 derives from either (naming.js strips non-hex).
+      const macForm = /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$/i.test(uid);
+      entry.checks.push({ field: 'unique id (MAC hex form)', expected: '12 hex digits', actual: uid, ok: macForm });
+      if (!macForm) entry.pass = false;
+      else entry.notes.push(`mac4 = ${mac4FromUniqueId(uid)} — clip names carry it as the deck suffix`);
+      decks.push(entry);
+    }
+    return { pass: decks.every((d) => d.pass), decks };
+  }
+
+  /** Expected TC input for a deck: declared intent wins over the role default. */
+  _expectedTcInput(uid) {
+    const declared = this.roster.find((e) => e.uniqueId === uid)?.tcInput ?? null;
+    if (declared) return { value: declared, declared: true };
+    return { value: uid === this.tcMasterDeckId ? 'internal' : 'external', declared: false };
   }
 
   async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000, actor = 'daemon' } = {}) {

@@ -385,6 +385,12 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       // duration, ts for every recent request, so "did my click arrive and
       // what did it cost" answers without external tracing.
       if (pathname === '/api/audit') return sendJson(res, 200, { count: requestRing.length, requests: requestRing.slice() });
+      // R-46 conformance audit: read-only configuration-vs-profile report per
+      // deck (pass/fail + diffs + notes). Never a write; the never-do list
+      // governs every write path.
+      if (pathname === '/api/conformance') {
+        return sendJson(res, 200, await orchestrator.conformanceAudit());
+      }
       // R-51 export: the persisted decision log normalized to the audit
       // record shape (ts, action, actor, durationMs, result, gate).
       if (pathname === '/api/audit-log') {
