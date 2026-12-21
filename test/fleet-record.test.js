@@ -261,6 +261,52 @@ test('verify-preview reports what verify would find without mutating the take (t
   assert.deepEqual(preview.anomalies, []);
 });
 
+test('stamp override persists with a reason, logs old vs new, and replays at startup (task-15)', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 10, take: 1 });
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  const uid = take.decks[0].uniqueId;
+
+  // Refusals: no reason, unknown deck, no-op override.
+  await assert.rejects(
+    orch.takeManager.stampTake(take.takeName, { decks: [{ uniqueId: uid, file: 'x.mp4' }] }),
+    /reason/
+  );
+  await assert.rejects(
+    orch.takeManager.stampTake(take.takeName, { decks: [{ uniqueId: 'nope' }], reason: 'why' }),
+    /unknown deck/
+  );
+  await assert.rejects(
+    orch.takeManager.stampTake(take.takeName, { decks: [{ uniqueId: uid, file: take.decks[0].file }], reason: 'why' }),
+    /changed nothing/
+  );
+
+  const stamped = await orch.takeManager.stampTake(take.takeName, {
+    decks: [{ uniqueId: uid, disk: { deviceName: 'sd2', workingsetIndex: 1, volumeName: 'MANUAL' } }],
+    reason: 'clip moved to sd2 mid-take; verify stamped the wrong slot',
+  });
+  assert.equal(stamped.changes.length, 1);
+  assert.equal(stamped.changes[0].before.disk.deviceName, 'sd1', 'old vs new is in the audit record');
+  assert.equal(stamped.changes[0].after.disk.deviceName, 'sd2');
+  assert.equal(take.decks[0].disk.deviceName, 'sd2');
+
+  const events = await eventStore.readAll('test-event');
+  const stampedEvent = events.find((e) => e.type === 'take-stamped');
+  assert.ok(stampedEvent, 'the override persists as an audited event');
+  assert.match(stampedEvent.payload.reason, /sd2/);
+
+  // Replay: a fresh manager rebuilt from the log keeps the override.
+  const tm2 = new TakeManager({
+    eventStore, eventId: 'test-event',
+    readClips: async () => [], readActiveDisk: async () => null,
+  });
+  tm2.loadFromEvents(events);
+  const replayed = tm2.takes.get(take.takeName);
+  assert.equal(replayed.decks[0].disk.deviceName, 'sd2');
+});
+
 test('readClipsFor shows both clip planes with per-clip map usability (task-7)', async (t) => {
   const { orch, uids } = await bootOrchestrator(t, { decks: 2 });
   const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 8, take: 1 });

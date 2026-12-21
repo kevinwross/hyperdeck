@@ -438,6 +438,47 @@ export class TakeManager extends EventEmitter {
   }
 
   /**
+   * Manual stamp override (task-15): set disk/file/foundOn stamps on a
+   * take's deck records when the record is known-stale (a clip landed after
+   * verify ran and readback cannot see it, or a stamp was simply wrong).
+   * The reason is REQUIRED — unexplained overrides are how records drift —
+   * and every change persists as a take-stamped event carrying old vs new,
+   * so audit sees exactly what moved and startup replay keeps it.
+   * @param {string} takeName
+   * @param {{decks: Array<{uniqueId: string, disk?: object|null, file?: string|null, foundOn?: object|null}>, reason?: string}} patch
+   */
+  async stampTake(takeName, { decks = null, reason = null } = {}) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (typeof reason !== 'string' || !reason.trim()) {
+      throw new Error('stamp override requires a reason (unexplained overrides are how records drift)');
+    }
+    if (!Array.isArray(decks) || decks.length === 0) {
+      throw new Error('stamp override requires a non-empty decks array');
+    }
+    const changes = [];
+    for (const entry of decks) {
+      const deck = take.decks.find((d) => d.uniqueId === entry?.uniqueId);
+      if (!deck) throw new Error(`unknown deck on take ${takeName}: ${entry?.uniqueId}`);
+      const before = { disk: deck.disk ?? null, file: deck.file ?? null, foundOn: deck.foundOn ?? null };
+      if (entry.disk !== undefined) deck.disk = entry.disk;
+      if (entry.file !== undefined) deck.file = entry.file;
+      if (entry.foundOn !== undefined) deck.foundOn = entry.foundOn;
+      const after = { disk: deck.disk ?? null, file: deck.file ?? null, foundOn: deck.foundOn ?? null };
+      if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ uniqueId: deck.uniqueId, before, after });
+    }
+    if (changes.length === 0) throw new Error('stamp override changed nothing — nothing to persist');
+    await this.eventStore.append(this.eventId, 'take-stamped', {
+      takeName,
+      reason: reason.trim(),
+      at: new Date().toISOString(),
+      changes,
+    });
+    this.emit('take', { ...take });
+    return { takeName, reason: reason.trim(), changes };
+  }
+
+  /**
    * Rebuild the takes map from the persisted event log at boot (field round 4,
    * 2026-12-09: after a daemon restart the selector lost every verified take
    * and `play` refused all of them, while tags survived as orphans). Replays
@@ -490,6 +531,17 @@ export class TakeManager extends EventEmitter {
             workingsetIndex: Number.isInteger(d.workingsetIndex) ? d.workingsetIndex : null,
             volumeName: d.volumeName ?? null,
           };
+        }
+      } else if (rec.type === 'take-stamped') {
+        // Manual stamp overrides (task-15) replay so a restart keeps them.
+        const take = this.takes.get(p.takeName);
+        if (!take) continue;
+        for (const ch of p.changes ?? []) {
+          const deck = take.decks.find((x) => x.uniqueId === ch.uniqueId);
+          if (!deck) continue;
+          if (ch.after?.disk !== undefined) deck.disk = ch.after.disk;
+          if (ch.after?.file !== undefined) deck.file = ch.after.file;
+          if (ch.after?.foundOn !== undefined) deck.foundOn = ch.after.foundOn;
         }
       } else if (rec.type === 'take-stopped') {
         const take = this.takes.get(p.takeName);

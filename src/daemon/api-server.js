@@ -353,6 +353,14 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         if (!orchestrator.takeManager) throw new Error('takes require persistence (eventStore+eventId)');
         return sendJson(res, 200, await orchestrator.takeManager.verifyPreview(decodeURIComponent(verifyPreviewMatch[1])));
       }
+      // Debugging surface (task-15): audited manual stamp override — reason
+      // required, old-vs-new persisted, replayed at startup.
+      const stampsMatch = /^\/api\/takes\/([^/]+)\/stamps$/.exec(pathname);
+      if (stampsMatch && req.method === 'POST') {
+        if (!orchestrator.takeManager) throw new Error('takes require persistence (eventStore+eventId)');
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await orchestrator.takeManager.stampTake(decodeURIComponent(stampsMatch[1]), body));
+      }
       const tagIdRoute = /^\/api\/tags\/([^/]+)$/.exec(pathname);
       if (tagIdRoute && (req.method === 'PATCH' || req.method === 'DELETE')) {
         const id = decodeURIComponent(tagIdRoute[1]);
