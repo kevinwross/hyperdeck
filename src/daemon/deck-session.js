@@ -642,6 +642,25 @@ export class DeckSession extends EventEmitter {
   }
 
   /**
+   * Guarded maintenance format (R-55), step 1 of the two-step token
+   * protocol: prepare the slot's card and receive the confirm token. A deck
+   * that rejects the prepare throws (error: field); a prepare without a
+   * token returns null so callers surface it instead of guessing.
+   */
+  async formatPrepare(slotId = 0, { filesystem = 'exFAT', volume = 'HYPERDECK' } = {}) {
+    const fields = this._checkedFields(await this.send(`format: slot id: ${slotId} prepare: ${filesystem} name: ${volume}`));
+    return fields.token ?? null;
+  }
+
+  /** Step 2: spend the prepare token. The disk is gone and the clip list
+   *  clears with it; a stale or unknown token throws (deck error field). */
+  async formatConfirm(token) {
+    if (!token) throw new Error('formatConfirm requires a token');
+    this._checkedFields(await this.send(`format: confirm: ${token}`));
+    return true;
+  }
+
+  /**
    * Frame-exact seek (the only plane that lands off-keyframe). Commands
    * `goto: timeline: n` (one parameter pair — p.15 rule) and verifies the
    * landing by readback: the deck, not the arithmetic, is the source of

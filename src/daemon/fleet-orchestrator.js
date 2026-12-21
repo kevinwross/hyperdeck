@@ -1342,9 +1342,12 @@ export class FleetOrchestrator extends EventEmitter {
           ['timecode preference', profile.timecodePreference, cfg['timecode preference']],
           ['timecode input', expected.value, cfg['timecode input']],
         ];
+        let tcCheck = null;
         for (const [field, want, got] of pinned) {
           const ok = got === want;
-          entry.checks.push({ field, expected: want, actual: got ?? null, ok });
+          const check = { field, expected: want, actual: got ?? null, ok };
+          entry.checks.push(check);
+          if (field === 'timecode input') tcCheck = check;
           if (!ok) entry.pass = false;
         }
         // Fields the profile pins only when the deck reports them (fakes and
@@ -1356,8 +1359,10 @@ export class FleetOrchestrator extends EventEmitter {
             entry.pass = false;
           }
         }
-        if (pinned[4] && !pinned[4].ok && !expected.declared) {
-          entry.notes.push('TC input intent undeclared or mismatched: declare tcInput in settings decks[] to pin it');
+        if (tcCheck && !tcCheck.ok && !expected.declared) {
+          entry.notes.push('TC input mismatched and intent undeclared: declare tcInput in settings decks[] to pin it');
+        } else if (tcCheck && !expected.declared) {
+          entry.notes.push('TC input intent undeclared (role default matched): declare tcInput in settings decks[] to pin it');
         }
       }
       // The deckid confirm: unique id carries the deck MAC — bare 12 hex
@@ -1377,6 +1382,43 @@ export class FleetOrchestrator extends EventEmitter {
     const declared = this.roster.find((e) => e.uniqueId === uid)?.tcInput ?? null;
     if (declared) return { value: declared, declared: true };
     return { value: uid === this.tcMasterDeckId ? 'internal' : 'external', declared: false };
+  }
+
+  /**
+   * Guarded fleet-format maintenance (R-55): operator-invoked, typed
+   * confirmation, IDLE-only (never during a take), two-step token format per
+   * deck. Deliberately outside R-46's never-do list — that governs automatic
+   * writes, this is human action — but logged like any decision: the audit
+   * event carries every deck's outcome. Clip clearing is inherent to format;
+   * tag lists reset with the next event context (a fresh eventId), never by
+   * clearing persisted tags — destructive data is not automated.
+   * @param {{confirm?: string, filesystem?: string, volume?: string}} opts
+   */
+  async maintenanceFormat({ confirm, filesystem = 'exFAT', volume = 'HYPERDECK' } = {}) {
+    if (confirm !== 'FORMAT') {
+      throw new Error('maintenanceFormat requires confirm: "FORMAT" (typed confirmation, R-55)');
+    }
+    if (this.fleetMode !== 'IDLE') {
+      throw new Error(`maintenanceFormat refuses outside IDLE (fleet is ${this.fleetMode}) — never during a take`);
+    }
+    const results = [];
+    for (const session of this.sessions.values()) {
+      const uid = this._uid(session);
+      const entry = { uniqueId: uid, name: session.state.name ?? null, prepared: false, confirmed: false, error: null };
+      try {
+        const token = await session.formatPrepare(0, { filesystem, volume });
+        if (!token) throw new Error('prepare returned no token');
+        entry.prepared = true;
+        await session.formatConfirm(token);
+        entry.confirmed = true;
+      } catch (e) {
+        entry.error = e.message ?? String(e);
+      }
+      results.push(entry);
+    }
+    await this._auditDecision('fleet-format', { results, filesystem, volume });
+    this.emit('fleet-event', { type: 'fleet-format', results });
+    return { ok: results.every((r) => r.confirmed), results };
   }
 
   async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000, actor = 'daemon' } = {}) {

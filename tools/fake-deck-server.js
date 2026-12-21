@@ -55,6 +55,8 @@ class FakeDeck {
     // lowSpaceSec overrides the reported remaining record time (the R-48
     // record-start guard reads the same field the storage watch alerts on).
     this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false, refuseStop: false, lowSpaceSec: null };
+    this._formatTokens = new Set(); // two-step format protocol (R-55)
+    this._formatSeq = 0;
     this.clipName = null;
     this.recordStartMs = null;
     this.recordStartFrames = 0;
@@ -370,6 +372,23 @@ class FakeDeck {
     if (cmd === 'playrange clear') {
       this.playRange = null;
       return 'playrange clear\n';
+    }
+    // Guarded maintenance format (R-55): two-step token protocol — prepare
+    // returns a token, confirm spends it; confirming clears the clip list
+    // because the disk is gone. Errors follow the deck's `error:` field.
+    if (cmd.startsWith('format')) {
+      if (cmd.includes('confirm:')) {
+        const m = /confirm:\s*([^\s]+)/.exec(cmd);
+        const token = m ? m[1] : null;
+        if (!token || !this._formatTokens.has(token)) return 'format confirm:\nerror: invalid token (161)\n';
+        this._formatTokens.delete(token);
+        this.clips = [];
+        return 'format confirm:\nstatus: ok\n';
+      }
+      if (!/prepare:/.test(cmd)) return 'format prepare:\nerror: missing prepare (162)\n';
+      const token = `fmt-${++this._formatSeq}`;
+      this._formatTokens.add(token);
+      return `format prepare:\ntoken: ${token}\n`;
     }
     // play (with combinable parameters, manual p.9)
     if (cmd === 'play' || cmd.startsWith('play:')) {

@@ -211,6 +211,10 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
     // intentional). Restores through the daemon's own sessions — one
     // persistent socket per deck.
     '/api/fleet/preview': () => orchestrator.restorePreviewFleet({ actor: 'rest' }),
+    // Guarded maintenance format (R-55): typed confirmation + IDLE-only,
+    // two-step token protocol per deck. Outside R-46's never-do list because
+    // it is human action, but audited like any decision.
+    '/api/fleet/format': (body) => orchestrator.maintenanceFormat(body),
     // Debugging surface (task-12): seek dry-run — predicted per-deck
     // landings, clamps, and exclusions without issuing goto/play.
     '/api/seek-preview': (body) => orchestrator.seekPreview(body),
