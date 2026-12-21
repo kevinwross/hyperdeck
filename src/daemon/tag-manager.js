@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { tcToFrames } from '../shared/tc.js';
 import { sanitizeComponent } from '../shared/naming.js';
 
-export const TAG_SOURCES = Object.freeze({ LIVE: 'live', REVIEW: 'review' });
+export const TAG_SOURCES = Object.freeze({ LIVE: 'live', REVIEW: 'review', BACKFILL: 'backfill' });
 export const LABEL_MAX = 16;          // in-place tag label edit cap (plan §UI)
 export const PRESET_LABEL_MAX = 8;    // preset button row cap (plan §UI; settings-side)
 export const UNDO_WINDOW_MS = 10_000; // R-44 "short undo" (process-lifetime; not persisted)

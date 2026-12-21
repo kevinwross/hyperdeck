@@ -144,6 +144,7 @@ export async function startDaemon(opts = {}) {
 
   const orchestrator = new FleetOrchestrator({
     roster, mode, eventStore, eventId, settings,
+    logger: log,
     tcMasterDeckId: settings.tcMasterDeckId ?? null,
     // TC freshness root: the monitor's sample cadence is what every pushed
     // readout carries, so 500 ms pushes need 500 ms samples behind them

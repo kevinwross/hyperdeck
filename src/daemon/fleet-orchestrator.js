@@ -21,6 +21,7 @@ import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
 import { deckClipName } from '../shared/naming.js';
 import { TcTimelineMap, clipUsable } from '../shared/position-map.js';
 import { tcToFrames, formatFrames } from '../shared/tc.js';
+import { NOOP_LOGGER } from './log.js';
 
 /** Per-deck ceiling for a fan-out command; the losing promise keeps running but is classified failed. */
 const DEFAULT_DECK_TIMEOUT_MS = 10000;
@@ -51,9 +52,9 @@ export class FleetOrchestrator extends EventEmitter {
   /**
    * @param {{roster: object[], mode?: string, eventStore?: import('./event-store.js').EventStore,
    *          eventId?: string, tcMasterDeckId?: string|null, monitorIntervalMs?: number,
-   *          settings?: object|null}} opts
+   *          settings?: object|null, logger?: object|null}} opts
    */
-  constructor({ roster = [], mode = 'simulate', eventStore = null, eventId = null, tcMasterDeckId = null, monitorIntervalMs = 1500, settings = null } = {}) {
+  constructor({ roster = [], mode = 'simulate', eventStore = null, eventId = null, tcMasterDeckId = null, monitorIntervalMs = 1500, settings = null, logger = null } = {}) {
     super();
     if (!Array.isArray(roster)) throw new Error('roster must be an array');
     if (roster.length === 0) throw new Error('roster must not be empty (enroll decks first, R-54)');
@@ -87,6 +88,7 @@ export class FleetOrchestrator extends EventEmitter {
         readClips: (uniqueId) => this._readClips(uniqueId),
         readActiveDisk: (uniqueId) => this._readActiveDisk(uniqueId),
       });
+      this.log = logger ?? NOOP_LOGGER;
       this.tagManager = new TagManager({ eventStore, eventId });
       // Tag mutations reach WS clients through the fleet-event channel.
       this.tagManager.on('tag', (evt) => this.emit('fleet-event', evt));
@@ -487,6 +489,71 @@ export class FleetOrchestrator extends EventEmitter {
     });
   }
 
+  /** Any non-deleted 'Start' tag on the take, whatever its source. */
+  _hasStartTag(takeName) {
+    return this.tagManager.list({}).some(
+      (t) => t.takeId === takeName && t.label === START_TAG_LABEL && !t.deleted,
+    );
+  }
+
+  /**
+   * Synthesize a missing 'Start' tag for a take whose start TC is verified.
+   * Offset is exactly 0 at startTc (the take head) and the tag carries
+   * source 'backfill', so synthesized anchors stay distinguishable from
+   * live captures. Idempotent: any non-deleted 'Start' tag on the take
+   * suppresses the write. A take without a verified startTc is skipped with
+   * a warning — an anchor there would be fabricated, not recorded.
+   * @returns {Promise<object|string|null>} the tag when created; a skip
+   *   reason otherwise; null when a Start tag already existed
+   */
+  async _backfillStartTag(take) {
+    if (this._hasStartTag(take.takeName)) return null;
+    if (!take.startTc) {
+      this.log.warn('tag', `Start tag not synthesized for ${take.takeName}: no verified startTc`, { takeName: take.takeName });
+      return 'skipped-unverified';
+    }
+    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const masterUid = master ? this._uid(master) : null;
+    const masterDeck = take.decks.find((d) => d.uniqueId === masterUid) ?? take.decks[0];
+    let fps = take.decks.find((d) => d.fps)?.fps ?? null;
+    if (fps === null && master) {
+      try { fps = await master.getFps(); } catch { fps = null; }
+    }
+    if (fps === null) fps = 60; // fixture decks without fps; offset 0 is fps-independent
+    const result = await this.tagManager.capture({
+      take,
+      absTc: take.startTc,
+      label: START_TAG_LABEL,
+      source: TAG_SOURCES.BACKFILL,
+      takeFile: masterDeck?.commandedClip ?? null,
+      fps,
+    });
+    this.emit('fleet-event', { type: 'tag-captured', tag: result.tag, backfilled: true });
+    return result.tag;
+  }
+
+  /**
+   * Ensure every given take carries a 'Start' tag — the startup sweep and
+   * the lazy selector-load path both call this. Best effort per policy (b):
+   * a failing backfill surfaces as tag-error and never blocks the caller.
+   * @returns {Promise<object[]>} the tags it created
+   */
+  async ensureStartTags(takes) {
+    if (!this.tagManager) return [];
+    const missing = takes.filter((t) => !this._hasStartTag(t.takeName));
+    const results = await Promise.allSettled(missing.map((t) => this._backfillStartTag(t)));
+    const created = [];
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.status === 'fulfilled') {
+        if (r.value && r.value.id) created.push(r.value);
+      } else {
+        this.emit('tag-error', { takeName: missing[i].takeName, error: r.reason?.message ?? String(r.reason) });
+      }
+    }
+    return created;
+  }
+
   /**
    * Tag-click load-ready (T4.2 / D-21 / D-22 / R-21): seek the fleet to
    * `tag − preRollSec` and enter READY — but ONLY when the fleet is not
@@ -860,6 +927,11 @@ export class FleetOrchestrator extends EventEmitter {
     }
     this.monitor.start();
     await this._adoptInFlight();
+    // Startup sweep: every persisted take carries a Start anchor (the lazy
+    // selector-load path covers takes that appear later). Fire-and-forget —
+    // boot never waits on a tag write.
+    this.ensureStartTags([...(this.takeManager?.takes.values() ?? [])])
+      .catch((e) => this.emit('tag-error', { error: e.message }));
     this._startStorageWatch();
     this._startAutoStopTimer();
     this.emit('started', results);

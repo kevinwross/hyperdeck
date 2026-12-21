@@ -432,6 +432,11 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         const takes = match === null || match === ''
           ? allTakes
           : allTakes.filter((t) => String(t.matchId ?? '') === String(match));
+        // Lazy Start-tag backfill: any take in this tree lacking a Start
+        // anchor gets one (idempotent, offset 0 at the verified head), so a
+        // loaded tree never shows a tagless verified take. Backfill failures
+        // surface as tag-error events; a GET never fails on them.
+        await orchestrator.ensureStartTags(takes).catch(() => {});
         const tags = orchestrator.tagManager ? orchestrator.tagManager.list({ match: match || null }) : [];
         return sendJson(res, 200, buildSelectorTree(takes, tags));
       }

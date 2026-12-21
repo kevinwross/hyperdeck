@@ -632,6 +632,9 @@ function renderTagRow(tag, node) {
   const row = document.createElement('div');
   row.className = 'cs-tag' + (loaded ? ' loaded' : '');
   row.dataset.tagId = tag.id;
+  if (tag.source === 'backfill') {
+    row.title = 'Synthesized Start anchor: offset 0 at the take head (not a live capture)';
+  }
 
   const tc = document.createElement('span');
   tc.className = 'cs-tag-tc';
