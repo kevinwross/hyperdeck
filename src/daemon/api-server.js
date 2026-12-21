@@ -403,6 +403,27 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       if (clipsRoute && req.method === 'GET') {
         return sendJson(res, 200, await orchestrator.readClipsFor(decodeURIComponent(clipsRoute[1])));
       }
+      // Debugging surface: the TC monitor's sample ring — the lockstep
+      // verdicts and per-deck health/tc readings the gate consumed, so
+      // full-vs-steady mode and spread decisions are inspectable post-hoc.
+      if (pathname === '/api/monitor') {
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const limitRaw = qs.get('limit');
+        let limit = 0;
+        if (limitRaw !== null && limitRaw !== '') {
+          limit = Number(limitRaw);
+          if (!Number.isInteger(limit) || limit < 0 || limit > 500) throw new Error('limit must be 0..500');
+        }
+        const monitor = orchestrator.monitor;
+        return sendJson(res, 200, {
+          intervalMs: monitor.intervalMs,
+          toleranceSec: monitor.toleranceSec,
+          lastLockstepAt: monitor.lastLockstepAt,
+          lastSpreadSec: monitor.lastSpreadSec,
+          current: monitor.snapshot(),
+          passes: monitor.sampleHistory(limit),
+        });
+      }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {
       // Command failures are answers, not crashes: 400 with the reason.

@@ -226,3 +226,30 @@ test('GET /api/decks/:id/clips answers both clip planes; unknown deck refuses (t
   assert.equal(missing.status, 400);
   assert.match((await missing.json()).error, /unknown deck/);
 });
+
+test('GET /api/monitor returns the sample ring and current snapshot (task-8)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  await waitFor(() => orchestrator.monitor.sampleHistory().length >= 1, { timeout: 8000 });
+  const m = await (await fetch(`${base}/api/monitor?limit=3`)).json();
+  assert.ok(Number.isFinite(m.intervalMs) && Number.isFinite(m.toleranceSec));
+  assert.ok(Array.isArray(m.passes) && m.passes.length >= 1 && m.passes.length <= 3);
+  assert.ok(m.current.decks.length === 2, 'current snapshot carries the fleet');
+
+  const bad = await fetch(`${base}/api/monitor?limit=9999`);
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /limit/);
+});

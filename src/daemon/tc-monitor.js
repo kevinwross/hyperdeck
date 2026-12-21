@@ -57,6 +57,11 @@ export class TcMonitor extends EventEmitter {
     this._timer = null;
     this._running = false;
     this._sampling = false;
+    // Debug ring (task-8): recent sample passes — the exact inputs the gate
+    // consumed — so full-vs-steady mode and spread verdicts are inspectable
+    // post-hoc instead of only while someone was listening.
+    this._ring = [];
+    this._ringMax = 120;
     // All sampling goes through one promise chain: the background loop and
     // gate passes (sampleTwice) must never sample a deck concurrently — two
     // reads inside one TC frame would misread "prev" and fake a FROZEN deck.
@@ -138,6 +143,12 @@ export class TcMonitor extends EventEmitter {
       }
       const lockstep = { spreadSec: spread, ok, toleranceSec: this.toleranceSec, at };
       this.emit('sample', { results, lockstep });
+      this._ring.push({
+        at,
+        lockstep: { spreadSec: spread, ok, toleranceSec: this.toleranceSec },
+        decks: results.map((r) => ({ uniqueId: r.uniqueId, health: r.health, tc: r.tc, seconds: r.seconds })),
+      });
+      if (this._ring.length > this._ringMax) this._ring.splice(0, this._ring.length - this._ringMax);
       return { results, lockstep };
     });
   }
@@ -240,6 +251,16 @@ export class TcMonitor extends EventEmitter {
   /** R-40 freshness: true when the fleet was verified in lockstep within `maxAgeMs`. */
   isFresh(maxAgeMs) {
     return this.lastLockstepAt !== null && Date.now() - this.lastLockstepAt <= maxAgeMs;
+  }
+
+  /**
+   * Debug ring (task-8): recent sample passes, oldest first, capped at
+   * `limit` (0 = the whole bounded ring). Each pass carries the lockstep
+   * verdict and per-deck {uniqueId, health, tc, seconds}.
+   */
+  sampleHistory(limit = 0) {
+    const out = this._ring.slice();
+    return limit > 0 ? out.slice(-limit) : out;
   }
 
   /** Immutable snapshot for the API/UI health indicator (R-45 feeds). */

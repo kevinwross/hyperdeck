@@ -134,3 +134,16 @@ test('sampleTwice provides the two-pass data the full gate consumes', async (t) 
     assert.ok(second.results[i].seconds > first.results[i].seconds, 'TC must advance between gate samples');
   }
 });
+
+test('sample ring records recent passes with lockstep verdicts (task-8)', async (t) => {
+  const { monitor } = await bootMonitor(t, 2, 100);
+  await waitFor(() => monitor.sampleHistory().length >= 2);
+  const passes = monitor.sampleHistory();
+  assert.ok(passes.length >= 2, 'the ring accumulates passes');
+  const pass = passes[passes.length - 1];
+  assert.ok(Number.isFinite(pass.at), 'each pass carries a wall timestamp');
+  assert.equal(pass.decks.length, 2);
+  assert.ok(pass.decks.every((d) => d.uniqueId && d.health), 'per-deck health/tc recorded');
+  assert.equal(typeof pass.lockstep.ok, 'boolean', 'the lockstep verdict is in the ring');
+  assert.equal(monitor.sampleHistory(1).length, 1, 'limit slices to the newest pass');
+});
