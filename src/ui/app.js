@@ -101,6 +101,19 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// Keyboard activation for the div-based controls (a11y pass, T6.7): every
+// control is focusable (tabindex in markup) and Enter/Space trigger the same
+// click path the pointer uses. Disabled controls keep focus but refuse.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const el = e.target;
+  if (!(el instanceof HTMLElement)) return;
+  if (!el.matches('.fcbtn, .dbtn, .lcd-btn, .spd')) return;
+  if (el.classList.contains('disabled')) return;
+  e.preventDefault();
+  el.click();
+});
+
 function toast(msg, isError = false) {
   els.toast.textContent = msg;
   els.toast.className = isError ? 'toast toast-err' : 'toast';
@@ -856,13 +869,13 @@ function buildDeckCard(deck, s) {
       </div>
     </div>
 
-    <div class="btn-grid">
-      <div class="dbtn" data-act="play"><span class="ic">▶</span>Play</div>
-      <div class="dbtn" data-act="stop"><span class="ic">■</span>Stop</div>
-      <div class="dbtn" data-act="rec"><span class="ic">●</span>Rec</div>
-      <div class="dbtn disabled" data-act="search" title="Per-deck clip list deferred (R-09, D-19)">Search</div>
-      <div class="dbtn" data-act="back"><span class="ic">|◀</span>Back</div>
-      <div class="dbtn" data-act="fwd"><span class="ic">▶|</span>Fwd</div>
+      <div class="btn-grid">
+        <div class="dbtn" data-act="play" tabindex="0" role="button"><span class="ic">▶</span>Play</div>
+        <div class="dbtn" data-act="stop" tabindex="0" role="button"><span class="ic">■</span>Stop</div>
+        <div class="dbtn" data-act="rec" tabindex="0" role="button"><span class="ic">●</span>Rec</div>
+        <div class="dbtn disabled" data-act="search" tabindex="0" role="button" aria-disabled="true" title="Per-deck clip list deferred (R-09, D-19)">Search</div>
+        <div class="dbtn" data-act="back" tabindex="0" role="button"><span class="ic">|◀</span>Back</div>
+        <div class="dbtn" data-act="fwd" tabindex="0" role="button"><span class="ic">▶|</span>Fwd</div>
       <div class="dbtn" data-act="menu">Menu</div>
       <div class="dbtn disabled" data-act="set" title="Set purpose TBD (plan §6.2)">Set</div>
     </div>
@@ -880,8 +893,8 @@ function buildDeckCard(deck, s) {
           <span class="lcd-tc">--:--:--:--</span>
         </div>
         <div class="lcd-btns">
-          <div class="lcd-btn" data-act="solo">SOLO</div>
-          <div class="lcd-btn" data-act="auto">AUTO-FLEET</div>
+          <div class="lcd-btn" data-act="solo" tabindex="0" role="button">SOLO</div>
+          <div class="lcd-btn" data-act="auto" tabindex="0" role="button">AUTO-FLEET</div>
         </div>
       </div>
 
@@ -906,7 +919,7 @@ function buildDeckCard(deck, s) {
       <div class="speed-grid">
         ${['¼x|25', '½x|50', '1x|100', '2x|200'].map((p) => {
           const [label, pct] = p.split('|');
-          return `<div class="spd" data-speed="${label}" data-pct="${pct}">${label}</div>`;
+          return `<div class="spd" data-speed="${label}" data-pct="${pct}" tabindex="0" role="button">${label}</div>`;
         }).join('')}
       </div>
     </div>`;

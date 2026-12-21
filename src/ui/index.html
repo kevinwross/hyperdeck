@@ -26,8 +26,8 @@
     <div class="fc-grid">
       <!-- Row 1: PLAY / STOP — Play on top, mirroring the deck cards' order;
            the LCD (col 3) spans rows 1–2 -->
-      <div class="fcbtn" id="btnPlay" data-act="play">▶ PLAY<span class="sub">play all</span></div>
-      <div class="fcbtn" id="btnStop" data-act="stop">■ STOP<span class="sub">stop all</span></div>
+      <div class="fcbtn" id="btnPlay" data-act="play" tabindex="0" role="button">▶ PLAY<span class="sub">play all</span></div>
+      <div class="fcbtn" id="btnStop" data-act="stop" tabindex="0" role="button">■ STOP<span class="sub">stop all</span></div>
       <div class="fc-lcd">
         <div class="fc-row1">
           <span class="fc-event" id="fcEvent">EVENT: —</span>
@@ -51,18 +51,18 @@
       </div>
       <!-- Row 2: REC / FMS — REC on row 2 like the deck cards; FMS moved up
            (field round 8: Kevin's AUTO STOP ↔ FMS swap) -->
-      <div class="fcbtn" id="btnRec" data-act="rec">● REC<span class="sub">record all</span></div>
-      <div class="fcbtn" id="btnFms" data-act="fms">FMS<span class="sub" id="fmsSub">off</span></div>
+      <div class="fcbtn" id="btnRec" data-act="rec" tabindex="0" role="button">● REC<span class="sub">record all</span></div>
+      <div class="fcbtn" id="btnFms" data-act="fms" tabindex="0" role="button">FMS<span class="sub" id="fmsSub">off</span></div>
       <!-- Row 3: +10s / AUTO STOP — shuttle (col 3) -->
-      <div class="fcbtn disabled" id="btnAdd10" data-act="add10">+10s<span class="sub">extend</span></div>
-      <div class="fcbtn" id="btnAutoStop" data-act="autostop">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
+      <div class="fcbtn disabled" id="btnAdd10" data-act="add10" tabindex="0" role="button" aria-disabled="true">+10s<span class="sub">extend</span></div>
+      <div class="fcbtn" id="btnAutoStop" data-act="autostop" tabindex="0" role="button">AUTO STOP<span class="sub" id="autoStopSub">off</span></div>
       <div class="fc-cell disabled" id="cellShuttle" title="Fleet shuttle — scrub commits on release (frame-exact goto)">
         <div class="ctl-label"><span>Shuttle · fleet</span><span class="val" data-shuttle-val>0%</span></div>
         <div class="track" data-act="shuttle"><div class="fillbar" style="width:0%"></div><div class="handle" style="left:0%"></div></div>
       </div>
       <!-- Row 4: MENU / SET — jog (col 3) -->
-      <div class="fcbtn" data-act="menu">MENU<span class="sub">event / FMS</span></div>
-      <div class="fcbtn" data-act="set">SET<span class="sub">match / prefix</span></div>
+      <div class="fcbtn" data-act="menu" tabindex="0" role="button">MENU<span class="sub">event / FMS</span></div>
+      <div class="fcbtn" data-act="set" tabindex="0" role="button">SET<span class="sub">match / prefix</span></div>
       <div class="fc-cell disabled" id="cellJog" title="Fleet jog — scroll or drag, commits on release">
         <div class="ctl-label"><span>Jog · fleet <span style="opacity:.6">(scroll)</span></span><span class="val" data-jog-val>+0 fr</span></div>
         <div class="jog-hints"><span>&lt;&lt;&lt;</span><span>&gt;&gt;&gt;</span></div>
