@@ -181,15 +181,55 @@ export async function startDaemon(opts = {}) {
   const onMonitorError = (e) => log.error('error', `tc monitor: ${e.message}`, { error: e });
   orchestrator.on('fleet-event', onFleetEvent);
   orchestrator.on('monitor-error', onMonitorError);
-  // Log then exit: the handlers record the crash with its stack but preserve
-  // crash semantics — a daemon that swallows exceptions limps on unknown.
+  // Log, dump, then exit: the handlers record the crash with its stack and
+  // write a post-mortem (state snapshot + event index + deck command rings)
+  // so a crash leaves evidence instead of silence, then preserve crash
+  // semantics — a daemon that swallows exceptions limps on unknown. A failed
+  // diagnostic never masks the crash it reports: the dump is best effort.
+  const postMortemDir = path.join(opts.dataDir || path.join(REPO_ROOT, 'data'), 'postmortems');
+  const safe = (fn) => {
+    try {
+      return fn();
+    } catch {
+      return null;
+    }
+  };
+  const dumpPostMortem = async (kind, e) => {
+    const at = new Date();
+    const file = path.join(postMortemDir, `${kind}-${at.toISOString().replace(/[:.]/g, '-')}.json`);
+    // The event index is async (a file read): safe() would capture the
+    // promise, so it gets its own awaited try/catch — a corrupt or missing
+    // log yields null, never a serialized Promise.
+    let eventIndex = null;
+    try {
+      eventIndex = (await eventStore.readAll(eventId)).slice(-200).map((r) => ({ seq: r.seq, type: r.type, ts: r.ts }));
+    } catch {
+      eventIndex = null;
+    }
+    const payload = {
+      kind,
+      at: at.toISOString(),
+      message: e?.message ?? String(e),
+      stack: e?.stack ?? null,
+      mode,
+      state: safe(() => orchestrator.snapshot()),
+      eventIndex,
+      commands: safe(() => [...orchestrator.sessions.values()].map((s) => ({
+        uniqueId: s.state.uniqueId ?? s.uniqueId,
+        ring: s.commandRing(20),
+      }))),
+    };
+    await fs.mkdir(postMortemDir, { recursive: true });
+    await fs.writeFile(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    log.error('error', `post-mortem written to ${file}`, { file });
+  };
   const onUncaught = (e) => {
     log.error('error', `uncaught exception: ${e.message}`, { error: e });
-    process.exit(1);
+    dumpPostMortem('exception', e).catch(() => {}).finally(() => process.exit(1));
   };
   const onRejection = (e) => {
     log.error('error', `unhandled rejection: ${e?.message ?? String(e)}`, { error: e });
-    process.exit(1);
+    dumpPostMortem('rejection', e).catch(() => {}).finally(() => process.exit(1));
   };
   process.on('uncaughtException', onUncaught);
   process.on('unhandledRejection', onRejection);

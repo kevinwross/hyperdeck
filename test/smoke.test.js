@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -103,4 +104,30 @@ test('startDaemon logs boot and decision categories through the injected logger 
   assert.ok(gateRec, 'the record decision lands in the gate category');
   await daemon.orchestrator.stopAll({ verifyDelayMs: 50 });
   await daemon.orchestrator.takeManager.settle();
+});
+
+test('post-mortem dump lands under data/ when the daemon crashes (task-21)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-crash-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = [
+    "import { startDaemon } from './src/daemon/index.js';",
+    "const d = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 1, dataDir: process.argv[1] });",
+    "setTimeout(() => { throw new Error('crash test'); }, 800);",
+  ].join('\n');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir]);
+  const code = await new Promise((resolve) => {
+    child.on('exit', (c) => resolve(c));
+    const killer = setTimeout(() => child.kill(), 20000);
+    child.on('exit', () => clearTimeout(killer));
+  });
+  assert.equal(code, 1, 'the crash exits nonzero');
+  const files = await fs.readdir(path.join(dir, 'postmortems'));
+  assert.equal(files.length, 1, 'exactly one post-mortem file');
+  const dump = JSON.parse(await fs.readFile(path.join(dir, 'postmortems', files[0]), 'utf8'));
+  assert.equal(dump.kind, 'exception');
+  assert.match(dump.message, /crash test/);
+  assert.ok(dump.stack, 'the crash stack is in the dump');
+  assert.ok(dump.state, 'the state snapshot is in the dump');
+  assert.ok(Array.isArray(dump.eventIndex), 'the event index is in the dump');
+  assert.ok(Array.isArray(dump.commands) && dump.commands.length === 1, 'deck command rings are in the dump');
 });

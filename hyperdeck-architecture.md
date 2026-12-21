@@ -172,7 +172,7 @@ Interface: `onMatchStart(matchId, round)`, `onMatchStop(matchId)`. The adapter t
 
 Durable append-only store (JSONL via `node:fs` initially; SQLite optional later), event-scoped, written on every mutation (takes, tags, match, settings). **Startup recovery:** reload the event store; **discover decks already recording and adopt** the in-progress recording as a take (bind clip name + start TC from readback); never silently start a second take. Stop-failure escalation + visible "STILL RECORDING" (R-42). One-click backup/export of the event store.
 
-**Audit trail:** decisions that would otherwise vanish with the WS channel persist as events — `gate-verdict` (every gate run: verdict, mode, reason, bad decks), `tag-error` (capture/backfill failures), `load-refusal` (busy or throwing tag loads). An audit append that fails is named on the fleet-event channel (`audit-error`), never swallowed, and never breaks the operation it records.
+**Audit trail:** decisions that would otherwise vanish with the WS channel persist as events — `gate-verdict` (every gate run: verdict, mode, reason, bad decks), `tag-error` (capture/backfill failures), `load-refusal` (busy or throwing tag loads). An audit append that fails is named on the fleet-event channel (`audit-error`), never swallowed, and never breaks the operation it records. **Post-mortems:** an uncaught exception or unhandled rejection logs with its stack, writes a JSON dump (state snapshot + event index + per-deck command rings) under `<dataDir>/postmortems/`, then exits nonzero — crashes leave evidence instead of silence; a failed dump never masks the crash it reports.
 
 ---
 
