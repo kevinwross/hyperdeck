@@ -69,14 +69,21 @@ test('recordAll → stopAll happy path: gate, roll confirmation, take verified, 
   assert.equal(orch.fleetMode, 'IDLE');
 
   await orch.takeManager.settle();
+  // The Start tag's offset backfill appends through the TAG manager, not the
+  // take manager — settle it too or the log read races the backfill.
+  await orch.tagManager.settle();
   const take = orch.takeManager.takes.get('ev_r_1_1');
   assert.equal(take.status, TAKE_STATUS.VERIFIED);
   assert.ok(take.startTc, 'verified take carries the fleet start TC');
   assert.ok(take.decks.every((d) => d.file && d.file.endsWith('.mp4')));
 
   const events = await eventStore.readAll('test-event');
-  // tag-added: the automatic 'Start' tag recordAll opens every take with.
-  assert.deepEqual(events.map((e) => e.type), ['take-created', 'take-disk', 'tag-added', 'take-stopped', 'take-verified']);
+  // tag-added: the automatic 'Start' tag recordAll opens every take with;
+  // tag-updated/tag-backfill: verify settles startTc and the backfill fills
+  // the Start offset (deterministic once both managers are settled).
+  assert.deepEqual(events.map((e) => e.type), [
+    'take-created', 'take-disk', 'tag-added', 'take-stopped', 'take-verified', 'tag-updated', 'tag-backfill',
+  ]);
 });
 
 test('recordAll stamps the recording disk; verify stamps foundOn; replay restores both (field round 13)', async (t) => {
