@@ -6,7 +6,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Plan
 
-**Status.** approved (direction); M1–M5 implemented and gate-passed 2026-12-08; **M5.5 (full prototype UI) implemented and gate-passed 2026-12-09** (sim 108/108 + bench read-only probe + render capture; SD telemetry + identify GATED on fw 9.0.2 — findings §17); M6 hardening next — see `hyperdeck-impl.md` for milestone status.
+**Status.** approved (direction); M1–M5 implemented and gate-passed 2026-12-08; **M5.5 (full prototype UI) implemented and gate-passed 2026-12-09** (sim 108/108 + bench read-only probe + render capture; SD telemetry + identify GATED on fw 9.0.2 — findings §17); M6 hardening next — see `hyperdeck-impl.md` for milestone status. Debugging-surface program (24 tasks: observability, dry-runs, reproduction, selftest, manual in `docs/debugging-tools.md`) complete 2026-12-21.
 
 **Authoritative for.** `hyperdeck-plan.md` (requirements R-IDs, decision register D-IDs, experiment register E-IDs) and `hyperdeck-architecture.md` (module layout, state machines, data model, pipelines). Read plan §3 + §6 and architecture §1–§7 before implementing; the rest is background.
 
@@ -14,7 +14,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Definition of done
 
-- [x] Tests pass: `node --test test/` (125 tests as of 2026-12-21; keep green each milestone)
+- [x] Tests pass: `node --test test/` (162 tests as of 2026-12-21; keep green each milestone)
 - [ ] Lint/type checks: none configured yet (add when tooling lands)
 - [ ] Documentation updated for any change to behavior, configuration, or public interface (plan / architecture / findings in the same change)
 - [ ] Bench-touching probes run read-only-clean (e.g. `node probes/tc-compare.js`)
@@ -64,4 +64,4 @@ Target-specific notes:
 - fw 9.0.2 `transport info` `status` reads `IDLE` during recording AND bounded play — roll/play state comes from the `recording` flag and fleet mode, never from `status` (field round 4 trace, 2026-12-09; the UI's card mode keys off both).
 - Windows: killing the daemon's background job leaves its `node` child orphaned and holding port 8383 (EADDRINUSE on relaunch) — free the port by pid (`Get-NetTCPConnection -LocalPort 8383`) before restarting (hit twice, 2026-12-09).
 - Linux/Pi are case-sensitive: ESM import specifiers must match on-disk case exactly.
-- cua UI runs: operate on display 1 only (1920×1140 at 0,0); Chrome session restore can drop the window on display 2 (different scale) and silently invalidate every coordinate — verify `bounds.x === 0` and correct via Normal → Move(0,0) → Maximized. Chromium exposes no web-content a11y tree: page interaction is coordinate clicks on a measured grid (REC 102,535 · STOP 225,435 · PLAY 102,435); toasts are the feedback channel. Full procedure, selector-collapse caveat, and fallbacks: `docs/cua-testing.md`.
+- cua UI runs: operate on display 1 only (1920×1140 at 0,0); Chrome session restore can drop the window on display 2 (different scale) and silently invalidate every coordinate — verify `bounds.x === 0` and correct via Normal → Move(0,0) → Maximized. Chromium exposes no web-content a11y tree: page interaction is coordinate clicks on a measured grid (REC 102,535 · STOP 225,435 · PLAY 102,435); toasts are the feedback channel. Full procedure and current selector behavior: `docs/cua-testing.md`.
