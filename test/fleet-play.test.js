@@ -226,3 +226,20 @@ test('seek-preview predicts landings, clamps, and exclusions without touching de
   // No deck command: the fleet never left IDLE.
   assert.equal(orch.fleetMode, 'IDLE');
 });
+
+test('playback end persists and broadcasts the decision with its preview map (task-22)', async (t) => {
+  const { orch, eventStore } = await boot(t, { decks: 2 });
+  const take = await makeTake(orch, { runMs: 700 });
+  const broadcast = [];
+  orch.on('fleet-event', (e) => broadcast.push(e));
+  await orch.playTake({ takeName: take.takeName });
+  await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+  await orch.takeManager.settle();
+
+  const events = await eventStore.readAll('test-event');
+  const ended = events.filter((e) => e.type === 'playback-ended');
+  assert.ok(ended.length >= 1, 'playback end persists as a decision event');
+  assert.ok(Array.isArray(ended[0].payload.decks), 'the payload carries the played decks');
+  assert.ok(ended[0].payload.preview && typeof ended[0].payload.preview === 'object', 'the watcher\'s restore rides in the payload');
+  assert.ok(broadcast.some((e) => e.type === 'playback-ended'), 'playback end also broadcasts');
+});

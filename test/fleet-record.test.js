@@ -504,3 +504,34 @@ test('fault injection: a refusing deck degrades the take per policy (b) (task-18
   await orch.takeManager.settle();
   assert.equal(take.status, TAKE_STATUS.DEGRADED, 'a refused deck degrades the take');
 });
+
+test('still-recording escalation persists and broadcasts (task-22)', async (t) => {
+  const { fleet, orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 3, take: 1 });
+  assert.equal(rec.ok, true);
+
+  // An unreadable deck cannot verify its stop: the escalation fires.
+  await fleet.decks[0].dropRest();
+  const broadcast = [];
+  orch.on('fleet-event', (e) => broadcast.push(e));
+  const stop = await orch.stopAll({ verifyDelayMs: 50 });
+  assert.ok(stop.stillRecording.includes(fleet.decks[0].uniqueId), 'the unreadable deck is flagged');
+  await orch.takeManager.settle();
+
+  const events = await eventStore.readAll('test-event');
+  const esc = events.find((e) => e.type === 'still-recording');
+  assert.ok(esc, 'the escalation persists as a decision event');
+  assert.deepEqual(esc.payload.uniqueIds, [fleet.decks[0].uniqueId]);
+  assert.ok(broadcast.some((e) => e.type === 'still-recording'), 'the escalation also broadcasts');
+});
+
+test('explicit preview restore persists and broadcasts (task-22)', async (t) => {
+  const { orch, eventStore } = await bootOrchestrator(t, { decks: 2 });
+  const broadcast = [];
+  orch.on('fleet-event', (e) => broadcast.push(e));
+  const restored = await orch.restorePreviewFleet();
+  assert.ok(Object.values(restored).every((v) => v === true), 'the fake decks restore cleanly');
+  const events = await eventStore.readAll('test-event');
+  assert.ok(events.some((e) => e.type === 'preview-restored'), 'the restore persists');
+  assert.ok(broadcast.some((e) => e.type === 'preview-restored'), 'the restore broadcasts');
+});

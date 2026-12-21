@@ -1151,6 +1151,9 @@ export class FleetOrchestrator extends EventEmitter {
     const stillRecording = results.filter((r) => r.stopped !== true).map((r) => r.uniqueId);
     if (stillRecording.length > 0) {
       this.emit('fleet-event', { type: 'still-recording', uniqueIds: stillRecording });
+      // Escalation is a decision: persist it too (task-22) — a WS-only alarm
+      // vanishes the moment the last client disconnects.
+      await this._auditDecision('still-recording', { uniqueIds: stillRecording });
     }
     // D-2/R-47: bounded playranges are cleared after play — a stop ends the
     // play, so clear here too (best effort; next playTake re-bounds anyway).
@@ -1351,7 +1354,11 @@ export class FleetOrchestrator extends EventEmitter {
    * intentional (plan §4.4).
    */
   async restorePreviewFleet() {
-    return this._restorePreview([...this.sessions.values()].map((s) => this._uid(s)));
+    const restored = await this._restorePreview([...this.sessions.values()].map((s) => this._uid(s)));
+    // Operator-explicit restore is a decision: persist + broadcast (task-22).
+    await this._auditDecision('preview-restored', { restored });
+    this.emit('fleet-event', { type: 'preview-restored', restored });
+    return restored;
   }
 
   /**
@@ -1415,6 +1422,9 @@ export class FleetOrchestrator extends EventEmitter {
           const preview = await this._restorePreview(states.map((s) => s.uniqueId));
           this.loaded = null;
           this._setFleetMode('IDLE');
+          // The restore result rides in the decision record (task-22): the
+          // watcher's restore is part of playback-end, not a separate call.
+          await this._auditDecision('playback-ended', { decks: states.map((s) => s.uniqueId), preview });
           this.emit('fleet-event', { type: 'playback-ended', decks: states.map((s) => s.uniqueId), preview });
         }
       } catch (e) {
