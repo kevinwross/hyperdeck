@@ -33,7 +33,7 @@ Target-specific notes:
 
 - **Windows:** long paths beyond 260 characters fail unless long-path support is enabled; use the path API even though Windows accepts `/`.
 - **Linux:** filename case is significant; a mismatched import resolves on Windows and fails here.
-- **Linux (Raspberry Pi):** confirm Node resolves for ARM64; with zero native deps there is nothing to cross-compile. No hosted runner by default — record the machine + last verified revision.
+- **Linux (Raspberry Pi):** confirm Node resolves for ARM64; with zero native deps there is nothing to cross-compile. Node resolves system-wide (`/usr/local/bin/node`, v26.15.1 on Bitwhiz/Bitsplit) — plain non-interactive SSH works without sourcing nvm; verify with a bare `ssh host 'node --version'` before trusting a Pi run. No hosted runner by default — record the machine + last verified revision.
 
 ## Architecture boundaries
 
