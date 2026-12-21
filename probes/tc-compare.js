@@ -59,15 +59,28 @@ function frames(tc, fps) {
   return Math.round(((p[0] * 3600 + p[1] * 60 + p[2]) * fps) + p[3]);
 }
 
+/** Hard per-sample deadline: a hung REST socket must never stall the whole
+ *  soak (seen 2026-12-21: one connection wedged with the socket timeout
+ *  never firing, freezing the sample loop for half an hour). A missed
+ *  sample records nulls and the loop continues. */
+function withSampleDeadline(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 (async () => {
   console.log(`TC compare: ${SAMPLES} samples x ${INTERVAL}ms @${FPS}fps. Internal unit = ${INTERNAL}\n`);
   const intDeltas = [];   // .151 display frames - master display frames, per sample
   const chainDeltas = { '192.168.10.227': [], '192.168.10.238': [] };
   for (let i = 0; i < SAMPLES; i++) {
-    const res = await Promise.all(HOSTS.map(async ([h]) => {
+    const res = (await withSampleDeadline(Promise.all(HOSTS.map(async ([h]) => {
       try { const r = await rest(h, 'GET', '/transports/0/timecode'); return { h, tc: r.json && r.json.display }; }
       catch (e) { return { h, tc: null, err: e.message }; }
-    }));
+    })), 15000, `sample ${i}`)) ?? HOSTS.map(([h]) => ({ h, tc: null, err: 'sample deadline' }));
     const master = frames(res.find(r => r.h === '192.168.10.153').tc, FPS);
     const parts = res.map(r => {
       const f = frames(r.tc, FPS);
@@ -91,7 +104,9 @@ function frames(tc, fps) {
   console.log(`${INTERNAL} (internal clock): ${stat(intDeltas)}`);
   for (const h of Object.keys(chainDeltas)) console.log(`${h} (chain): ${stat(chainDeltas[h])}`);
   const ok = intDeltas.length && Math.max(...intDeltas.map(Math.abs)) <= 2 * FPS && Math.abs(intDeltas[intDeltas.length - 1] - intDeltas[0]) <= FPS;
-  console.log(ok
-    ? '\nVERDICT: internal-clock unit tracks the chain within ~2 frames and is stable over the window — acceptable for replay purposes.'
-    : '\nVERDICT: internal-clock unit is NOT within tolerance / is drifting — do not treat as chain-accurate.');
+  console.log(intDeltas.length === 0
+    ? '\nVERDICT: no usable internal-clock samples — the soak measured nothing; re-run with the chain TC source live.'
+    : ok
+      ? '\nVERDICT: internal-clock unit tracks the chain within ~2 frames and is stable over the window — acceptable for replay purposes.'
+      : '\nVERDICT: internal-clock unit is NOT within tolerance / is drifting — do not treat as chain-accurate.');
 })();
