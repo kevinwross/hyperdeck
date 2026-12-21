@@ -468,6 +468,19 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       if (sessionRoute && req.method === 'GET') {
         return sendJson(res, 200, orchestrator.sessionDiagnostics(decodeURIComponent(sessionRoute[1])));
       }
+      // Debugging surface (task-16): the deck's recent commands on both
+      // planes — what the deck actually answered, with latency.
+      const commandsRoute = /^\/api\/decks\/([^/]+)\/commands$/.exec(pathname);
+      if (commandsRoute && req.method === 'GET') {
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const limitRaw = qs.get('limit');
+        let limit = 0;
+        if (limitRaw !== null && limitRaw !== '') {
+          limit = Number(limitRaw);
+          if (!Number.isInteger(limit) || limit < 0 || limit > 100) throw new Error('limit must be 0..100');
+        }
+        return sendJson(res, 200, { commands: orchestrator.deckCommands(decodeURIComponent(commandsRoute[1]), limit) });
+      }
       // Debugging surface: the TC monitor's sample ring — the lockstep
       // verdicts and per-deck health/tc readings the gate consumed, so
       // full-vs-steady mode and spread decisions are inspectable post-hoc.

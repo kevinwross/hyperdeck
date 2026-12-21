@@ -650,6 +650,14 @@ export class FleetOrchestrator extends EventEmitter {
     return session.probe(command);
   }
 
+  /** Debugging surface (task-16): one deck's recent commands on both planes
+   *  — command, latency, ok/error, reply summary or HTTP status. */
+  deckCommands(uniqueId, limit = 0) {
+    const session = this._findSession(uniqueId);
+    if (!session) throw new Error(`unknown deck: ${uniqueId}`);
+    return session.commandRing(limit);
+  }
+
   /**
    * Seek dry-run (task-12): per-deck timeline landing for a TC WITHOUT
    * issuing goto/play — the map each deck would build, the timeline frame

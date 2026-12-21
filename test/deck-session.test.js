@@ -190,3 +190,35 @@ test('probe passes whitelisted read-only commands through and refuses the rest (
   await assert.rejects(session.probe('record: clip: nope'), /not whitelisted/);
   await assert.rejects(session.probe(''), /not whitelisted/);
 });
+
+test('command ring records both planes with latency and reply summaries (task-16)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const session = makeSession(fleet.decks[0]);
+  t.after(() => session.close());
+  await session.connect();
+
+  await session.send('transport info', { quietMs: 100 });
+  await session.getConfiguration(); // Ethernet plane
+  await session.getTimecode(); // REST plane
+
+  const ring = session.commandRing();
+  assert.ok(ring.length >= 3, 'connect + the three calls are in the ring');
+  const eth = ring.filter((r) => r.plane === 'eth');
+  const rest = ring.filter((r) => r.plane === 'rest');
+  assert.ok(eth.length >= 1 && rest.length >= 1, 'both planes recorded');
+  assert.ok(eth.every((r) => r.ok === true && Number.isFinite(r.ms) && typeof r.reply === 'string'));
+  assert.ok(rest.every((r) => r.ok === true && r.status === 200));
+  assert.ok(ring.every((r) => !Number.isNaN(Date.parse(r.at))));
+
+  // A failed command is recorded, never swallowed.
+  session.close();
+  await sleep(50);
+  await assert.rejects(session.send('transport info', { quietMs: 50, timeoutMs: 100 }));
+  const after = session.commandRing();
+  const failed = after[after.length - 1];
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /not connected/);
+
+  assert.equal(session.commandRing(2).length, 2, 'limit slices to the newest');
+});

@@ -77,6 +77,16 @@ export function parseSlotInfo(text) {
  *  able to mutate a deck. Everything else refuses at the boundary. */
 const PROBE_COMMANDS = Object.freeze(['transport info', 'slot info', 'configuration', 'display timecode']);
 
+/** Bounded command ring size (task-16): enough for a gate + seek + verify
+ *  round trip, small enough to stay trivial in memory. */
+const CMD_RING_MAX = 100;
+
+/** First non-empty line of an Ethernet reply, capped — a summary, not a dump. */
+function summarizeReply(text) {
+  const line = String(text ?? '').split('\n').map((l) => l.trim()).filter(Boolean)[0] ?? null;
+  return line ? line.slice(0, 160) : null;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class DeckSession extends EventEmitter {
@@ -120,6 +130,7 @@ export class DeckSession extends EventEmitter {
     this._reconnectTimer = null;
     this._reconnectAttempt = 0;
     this._slotTimer = null;
+    this._cmdRing = []; // debug ring (task-16): last N commands + replies
     // Session diagnostics (task-9): the reconnect record a flapping network
     // leaves behind — connect count, attempts, last error, scheduled
     // reconnects, and the current socket's uptime — inspectable after the
@@ -184,6 +195,22 @@ export class DeckSession extends EventEmitter {
       default:
         throw new Error(`probe command not whitelisted: ${JSON.stringify(command)}`);
     }
+  }
+
+  /** Bounded command-ring append (task-16); failures are recorded, never swallowed. */
+  _ringPush(entry) {
+    this._cmdRing.push(entry);
+    if (this._cmdRing.length > CMD_RING_MAX) this._cmdRing.splice(0, this._cmdRing.length - CMD_RING_MAX);
+  }
+
+  /**
+   * Debug ring read (task-16): the deck's recent commands on both planes —
+   * command, plane, latency, ok/error, reply summary or HTTP status.
+   * Newest last; `limit` caps (0 = the whole bounded ring).
+   */
+  commandRing(limit = 0) {
+    const out = this._cmdRing.slice();
+    return limit > 0 ? out.slice(-limit) : out;
   }
 
   /**
@@ -329,7 +356,27 @@ export class DeckSession extends EventEmitter {
    * @param {{quietMs?: number, timeoutMs?: number}} [opts]
    * @returns {Promise<string>} raw response text
    */
-  send(cmd, { quietMs = ETH_CMD_QUIET_MS, timeoutMs = ETH_CMD_TIMEOUT_MS } = {}) {
+  /**
+   * Ring-recorded wrapper (task-16): every Ethernet command lands in the
+   * debug ring with latency and a reply summary; callers unchanged.
+   */
+  send(cmd, opts = {}) {
+    const started = Date.now();
+    const result = this._send(cmd, opts);
+    result.then(
+      (text) => this._ringPush({
+        plane: 'eth', command: cmd, at: new Date(started).toISOString(),
+        ms: Date.now() - started, ok: true, reply: summarizeReply(text),
+      }),
+      (e) => this._ringPush({
+        plane: 'eth', command: cmd, at: new Date(started).toISOString(),
+        ms: Date.now() - started, ok: false, error: e?.message ?? String(e),
+      })
+    );
+    return result;
+  }
+
+  _send(cmd, { quietMs = ETH_CMD_QUIET_MS, timeoutMs = ETH_CMD_TIMEOUT_MS } = {}) {
     const run = async () => {
       const socket = this._socket;
       if (!socket || socket.destroyed) throw new Error('ethernet socket not connected');
@@ -463,7 +510,29 @@ export class DeckSession extends EventEmitter {
     });
   }
 
+  /**
+   * Ring-recorded wrapper (task-16): every REST call lands in the debug
+   * ring with latency and HTTP status; retry internals unchanged.
+   */
   async rest(method, path, body) {
+    const started = Date.now();
+    try {
+      const r = await this._restWithRetries(method, path, body);
+      this._ringPush({
+        plane: 'rest', command: `${method} ${path}`, at: new Date(started).toISOString(),
+        ms: Date.now() - started, ok: true, status: r.status ?? null,
+      });
+      return r;
+    } catch (e) {
+      this._ringPush({
+        plane: 'rest', command: `${method} ${path}`, at: new Date(started).toISOString(),
+        ms: Date.now() - started, ok: false, error: e?.message ?? String(e),
+      });
+      throw e;
+    }
+  }
+
+  async _restWithRetries(method, path, body) {
     let lastErr;
     for (let attempt = 0; attempt < REST_RETRIES; attempt++) {
       try {

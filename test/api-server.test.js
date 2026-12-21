@@ -356,3 +356,32 @@ test('POST /api/decks/:id/probe passes whitelisted commands and refuses the rest
   assert.equal(unknown.status, 400);
   assert.match((await unknown.json()).error, /unknown deck/);
 });
+
+test('GET /api/decks/:id/commands returns the command ring; unknown deck refuses (task-16)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+    await fleet.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const ok = await (await fetch(`${base}/api/decks/${encodeURIComponent(roster[0].uniqueId)}/commands?limit=5`)).json();
+  assert.ok(Array.isArray(ok.commands));
+  assert.ok(ok.commands.length >= 1, 'connect traffic is in the ring');
+  assert.ok(ok.commands.every((c) => c.plane === 'eth' || c.plane === 'rest'));
+
+  const missing = await fetch(`${base}/api/decks/no-such-deck/commands`);
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /unknown deck/);
+
+  const bad = await fetch(`${base}/api/decks/${encodeURIComponent(roster[0].uniqueId)}/commands?limit=999`);
+  assert.equal(bad.status, 400);
+});
