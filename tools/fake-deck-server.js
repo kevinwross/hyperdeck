@@ -50,8 +50,9 @@ class FakeDeck {
     // Fault injection (task-18): rehearse policy (b) and gate paths without
     // hardware. slowMs delays every REST response; refuseRecord answers the
     // record POST with 400; unconfirmedRecord acks without rolling (the
-    // confirmation poll then sees nothing — the timeout signature).
-    this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false };
+    // confirmation poll then sees nothing — the timeout signature);
+    // refuseStop answers the stop POST with 500 (the R-42 stop-failure path).
+    this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false, refuseStop: false };
     this.clipName = null;
     this.recordStartMs = null;
     this.recordStartFrames = 0;
@@ -499,6 +500,7 @@ class FakeDeck {
       return undefined;
     }
     if (p === `${REST_BASE}/transports/0/stop` && req.method === 'POST') {
+      if (this.faults.refuseStop) return sendJson(500, { error: 'stop refused (fault injection)' });
       this.stopPlayback();
       this.stopRecording();
       return send204();

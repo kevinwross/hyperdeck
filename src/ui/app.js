@@ -901,6 +901,7 @@ function buildDeckCard(deck, s) {
     <div class="status-col">
       <div class="status-light err" title="">✕</div>
       <div class="status-text">—</div>
+      <div class="still-rec-badge" style="display:none">STILL REC</div>
       <div class="deck-name"></div>
       <div class="speed-grid">
         ${['¼x|25', '½x|50', '1x|100', '2x|200'].map((p) => {
@@ -928,6 +929,7 @@ function buildDeckCard(deck, s) {
     autoBtn: root.querySelector('[data-act="auto"]'),
     light: root.querySelector('.status-light'),
     statusText: root.querySelector('.status-text'),
+    stillRec: root.querySelector('.still-rec-badge'),
     name: root.querySelector('.deck-name'),
     controls: root.querySelector('.controls'),
     dbtns: [...root.querySelectorAll('.dbtn')],
@@ -1136,6 +1138,15 @@ function updateDeckCard(card, deck, s) {
   card.mode.className = `lcd-mode ${mode.cls}`;
   card.mode.textContent = mode.label;
   card.format.textContent = deck.fileFormat ?? '—';
+  // R-42 / T6.2: the visible STILL RECORDING state while a deck's stop
+  // failed its retries; the snapshot carries attempts and the last error.
+  const stopFail = (s.stopFailure?.uniqueIds || []).includes(deck.uniqueId)
+    ? ((s.stopFailure.failures || []).find((f) => f.uniqueId === deck.uniqueId) ?? null)
+    : null;
+  card.stillRec.style.display = stopFail ? '' : 'none';
+  if (stopFail) {
+    card.stillRec.title = `STILL RECORDING — stop failed ${stopFail.attempts}× (R-42) · last error: ${stopFail.lastError ?? 'unverified'}`;
+  }
   // Storage column (field round 11): REST /media workingset is primary (three
   // slots, USB/NAS included); Ethernet `slot info` is the fallback. The LCD
   // label names the ACTIVE disk (SD 1 / SD 2 / USBC); a deck that answers
@@ -1512,6 +1523,8 @@ function handleFleetEvent(msg) {
     toast(`Pre-take gate aborted: ${msg.gate?.reason ?? 'see state'}`, true);
   } else if (t === 'still-recording') {
     toast(`STILL RECORDING: ${(msg.uniqueIds || []).join(', ')} — stop did not verify`, true);
+  } else if (t === 'stop-failure-alarm') {
+    toast(`STOP ALARM (R-42): STILL RECORDING after ${msg.attempts} attempts: ${(msg.uniqueIds || []).join(', ')}`, true);
   } else if (t === 'record-all' && msg.results) {
     const failed = msg.results.filter((r) => !r.rolled);
     if (failed.length) toast(`Roll unconfirmed: ${failed.map((f) => f.uniqueId).join(', ')}`, true);

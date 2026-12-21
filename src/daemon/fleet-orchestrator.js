@@ -38,6 +38,10 @@ const START_TAG_LABEL = 'Start';
  *  space-ok). The fill gauges show how full a disk is; this shows how long
  *  it can still record — the operational number for a disk swap. */
 const LOW_SPACE_REMAINING_SEC = 600;
+/** R-42 / T6.2: a failed stop is retried this many times before the alarm
+ *  escalates — one lost `stop` (findings §4) must not pass silently, and a
+ *  transient deck hiccup must not cry wolf either. */
+const STOP_RETRY_ATTEMPTS = 2;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -77,6 +81,7 @@ export class FleetOrchestrator extends EventEmitter {
     // settles them before teardown — a dangling append races cleanup.
     this._backfills = new Set();
     this._lowSpace = new Set(); // edge-trigger keys (uid/device) for low-space alerts
+    this._stopFailures = new Map(); // uid → {attempts, lastError, at}; the visible STILL RECORDING state
     this._storageWatch = null;
     if (eventStore) {
       if (!eventId) throw new Error('eventStore requires an eventId');
@@ -998,6 +1003,11 @@ export class FleetOrchestrator extends EventEmitter {
       autoStop: this.autoStopSnapshot(),
       tcMasterDeckId: this.tcMasterDeckId,
       settings: { tagLabels: this.tagLabels, preRollSec: this.preRollSec },
+      // R-42 / T6.2: the visible STILL RECORDING state — decks whose stop
+      // failed retries; null once a clean stop clears it.
+      stopFailure: this._stopFailures.size > 0
+        ? { uniqueIds: [...this._stopFailures.keys()], failures: [...this._stopFailures.values()] }
+        : null,
     };
   }
 
@@ -1248,37 +1258,52 @@ export class FleetOrchestrator extends EventEmitter {
   async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000 } = {}) {
     this._stopWatcher();
     const sessions = [...this.sessions.values()]; // everyone — no solo filter (R-31)
-    const settled = await Promise.allSettled(
-      sessions.map(async (session) => {
-        const uid = this._uid(session);
-        // One stop endpoint halts recording AND playback; both sides are
-        // verified by readback (recording via record state, playback via
-        // play state). A failure on either side flags the deck.
-        const r = await withTimeout(session.stop(), perDeckTimeoutMs, `stop ${uid}`);
-        const pb = await withTimeout(session.stopPlayback(), perDeckTimeoutMs, `stopPlayback ${uid}`)
-          .catch(() => ({ stopped: null }));
-        // Restore preview so the deck's `display` TC returns to the live
-        // chain TC. Findings §14: a positioned/stopped deck reads a frozen
-        // position TC — without this the LCD readout and the monitor's
-        // advancing check stay stale after every take. Best effort per
-        // policy (b): a failed restore is flagged in the result, not fatal.
-        const pv = await withTimeout(session.previewEnable(true), perDeckTimeoutMs, `preview ${uid}`)
-          .then(() => true)
-          .catch(() => false);
-        return { uniqueId: uid, stopped: r.stopped, playbackStopped: pb.stopped, previewRestored: pv };
-      })
-    );
-    const results = settled.map((r, i) => (
-      r.status === 'fulfilled'
-        ? r.value
-        : { uniqueId: this._uid(sessions[i]), stopped: false, error: r.reason?.message ?? String(r.reason) }
-    ));
-    const stillRecording = results.filter((r) => r.stopped !== true).map((r) => r.uniqueId);
+    const results = new Map();
+    for (const session of sessions) {
+      const uid = this._uid(session);
+      try {
+        results.set(uid, await this._stopDeckOnce(session, perDeckTimeoutMs));
+      } catch (e) {
+        results.set(uid, { uniqueId: uid, stopped: false, error: e.message ?? String(e) });
+      }
+    }
+    // R-42: bounded retries before the alarm — a transient refusal (deck busy
+    // finalizing, findings §15) gets a second chance; a persistent one must
+    // escalate loudly rather than sit in a toast nobody saw.
+    let attempts = 1;
+    for (let i = 0; i < STOP_RETRY_ATTEMPTS; i++) {
+      const failed = [...results.values()].filter((r) => r.stopped !== true);
+      if (failed.length === 0) break;
+      attempts += 1;
+      for (const r of failed) {
+        const session = sessions.find((s) => this._uid(s) === r.uniqueId);
+        if (!session) continue;
+        try {
+          results.set(r.uniqueId, await this._stopDeckOnce(session, perDeckTimeoutMs));
+        } catch (e) {
+          results.set(r.uniqueId, { ...results.get(r.uniqueId), stopped: false, error: e.message ?? String(e) });
+        }
+      }
+    }
+    const list = [...results.values()];
+    const stillRecording = list.filter((r) => r.stopped !== true).map((r) => r.uniqueId);
     if (stillRecording.length > 0) {
       this.emit('fleet-event', { type: 'still-recording', uniqueIds: stillRecording });
       // Escalation is a decision: persist it too (task-22) — a WS-only alarm
       // vanishes the moment the last client disconnects.
       await this._auditDecision('still-recording', { uniqueIds: stillRecording });
+      // R-42 / T6.2: retries exhausted → alarm. Persisted like the flag, on
+      // the deck cards as the visible STILL RECORDING state (snapshot).
+      const failures = stillRecording.map((uid) => {
+        const r = results.get(uid);
+        return { uniqueId: uid, attempts, lastError: r?.error ?? null, at: new Date().toISOString() };
+      });
+      for (const f of failures) this._stopFailures.set(f.uniqueId, f);
+      this.log.error('stop', `STILL RECORDING after ${attempts} stop attempts: ${stillRecording.join(', ')}`, { failures });
+      this.emit('fleet-event', { type: 'stop-failure-alarm', uniqueIds: stillRecording, attempts, failures });
+      await this._auditDecision('stop-failure-alarm', { uniqueIds: stillRecording, attempts, failures });
+    } else if (this._stopFailures.size > 0) {
+      this._stopFailures.clear(); // a clean stop clears the visible alarm state
     }
     // D-2/R-47: bounded playranges are cleared after play — a stop ends the
     // play, so clear here too (best effort; next playTake re-bounds anyway).
@@ -1290,8 +1315,25 @@ export class FleetOrchestrator extends EventEmitter {
     }
     this.loaded = null;
     this._setFleetMode('IDLE');
-    this.emit('fleet-event', { type: 'stop-all', results, stillRecording });
-    return { results, stillRecording };
+    this.emit('fleet-event', { type: 'stop-all', results: list, stillRecording });
+    return { results: list, stillRecording };
+  }
+
+  /**
+   * One stop attempt against a deck: the stop endpoint halts recording AND
+   * playback, both sides verified by readback; preview restore brings the
+   * `display` TC back to the live chain (findings §14). A failed preview is
+   * flagged in the result, never fatal (policy (b)).
+   */
+  async _stopDeckOnce(session, perDeckTimeoutMs) {
+    const uid = this._uid(session);
+    const r = await withTimeout(session.stop(), perDeckTimeoutMs, `stop ${uid}`);
+    const pb = await withTimeout(session.stopPlayback(), perDeckTimeoutMs, `stopPlayback ${uid}`)
+      .catch(() => ({ stopped: null }));
+    const pv = await withTimeout(session.previewEnable(true), perDeckTimeoutMs, `preview ${uid}`)
+      .then(() => true)
+      .catch(() => false);
+    return { uniqueId: uid, stopped: r.stopped, playbackStopped: pb.stopped, previewRestored: pv };
   }
 
   // ---- Seek / play / speed (M3, T3.1–T3.4) ----
