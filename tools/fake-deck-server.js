@@ -51,8 +51,10 @@ class FakeDeck {
     // hardware. slowMs delays every REST response; refuseRecord answers the
     // record POST with 400; unconfirmedRecord acks without rolling (the
     // confirmation poll then sees nothing — the timeout signature);
-    // refuseStop answers the stop POST with 500 (the R-42 stop-failure path).
-    this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false, refuseStop: false };
+    // refuseStop answers the stop POST with 500 (the R-42 stop-failure path);
+    // lowSpaceSec overrides the reported remaining record time (the R-48
+    // record-start guard reads the same field the storage watch alerts on).
+    this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false, refuseStop: false, lowSpaceSec: null };
     this.clipName = null;
     this.recordStartMs = null;
     this.recordStartFrames = 0;
@@ -519,7 +521,7 @@ class FakeDeck {
           clipCount: this.clips.length,
           deviceName: 'sd1',
           index: 0,
-          remainingRecordTime: 18646,
+          remainingRecordTime: this.faults.lowSpaceSec == null ? 18646 : this.faults.lowSpaceSec,
           remainingSpace: 110553858048,
           totalSpace: 128031129600,
           volume: 'UNTITLED',

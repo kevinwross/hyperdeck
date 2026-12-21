@@ -137,7 +137,7 @@ Transitions: IDLE→ARMED (gate pass or FMS arm); ARMED→RECORDING (trigger); R
 ## 6. Record pipeline (gates first-class)
 
 1. **Trigger** — main-panel REC or FMS match-start (D-3/R-25).
-2. **Pre-take gate** — steady state: tc-monitor **freshness** check (< ~2 s old, all participants green) → issue in < 500 ms (R-40). Cold start / after fault / after idle: full two-sample 4 s lockstep gate. Plus input-signal + format guard. **Tiered failure (D-1):** master bad → abort (override); slave bad → proceed + `DEGRADED k/n` at creation; spread bad → abort + override.
+2. **Pre-take gate** — steady state: tc-monitor **freshness** check (< ~2 s old, all participants green) → issue in < 500 ms (R-40). Cold start / after fault / after idle: full two-sample 4 s lockstep gate. Plus input-signal + format guard. **Record-start capacity guard (R-48 / T6.4):** a participant whose record target reports under 120 s of record time aborts the gate before TC health is considered — a card that splits a take mid-roll is the disaster the guard exists for; the 600 s remaining-time alert (storage watch) warns earlier on the same field, and an unreadable storage plane never blocks. **Tiered failure (D-1):** master bad → abort (override); slave bad → proceed + `DEGRADED k/n` at creation; spread bad → abort + override.
 3. **Issue** — parallel `record` with explicit `clipName = {takeName}_{mac4}` (never auto-numbering; needed for live tag binding).
 4. **Roll confirmation** — poll `recording:true` per deck with timeout; classify per-deck failure; partial-failure policy (b).
 5. **Take record** created immediately (status `recording`) with expected per-deck files.

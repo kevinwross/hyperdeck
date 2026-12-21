@@ -42,6 +42,13 @@ const LOW_SPACE_REMAINING_SEC = 600;
  *  escalates — one lost `stop` (findings §4) must not pass silently, and a
  *  transient deck hiccup must not cry wolf either. */
 const STOP_RETRY_ATTEMPTS = 2;
+/** R-48 / T6.4: record-start capacity guard. A participant whose record
+ *  target reports less than this many seconds of record time aborts the
+ *  pre-take gate — a card that splits or loses a take mid-roll is the
+ *  disaster the guard exists for (space-out failover is an open question,
+ *  findings §9). The 600 s remaining-time alert (storage watch) warns
+ *  earlier; this is the block. */
+const RECORD_START_MIN_REMAINING_SEC = 120;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -1087,6 +1094,22 @@ export class FleetOrchestrator extends EventEmitter {
       degraded: false,
       verdict: 'proceed',
     };
+    // R-48 / T6.4: record-start capacity guard, checked before TC health —
+    // a full card is a reason not to roll regardless of clock health. An
+    // unreadable storage plane never blocks: the storage watch already flags
+    // what it can see, and the guard does not guess.
+    const lowDecks = [];
+    for (const p of participants) {
+      const secs = this._remainingRecordTimeSec(p);
+      if (secs !== null && secs < RECORD_START_MIN_REMAINING_SEC) {
+        lowDecks.push(`${this._uid(p)} (${Math.round(secs / 60)} min)`);
+      }
+    }
+    if (lowDecks.length > 0) {
+      result.verdict = 'abort';
+      result.reason = `record target low: ${lowDecks.join(', ')} below ${RECORD_START_MIN_REMAINING_SEC} s (R-48)`;
+      return result;
+    }
     if (masterBad && !override) {
       result.verdict = 'abort';
       result.reason = `TC master ${masterUid} unreadable/frozen/offline (D-1: abort; override available)`;
@@ -1255,6 +1278,19 @@ export class FleetOrchestrator extends EventEmitter {
    * R-42 — never leave a deck recording). Finalizes the active take; post-take
    * verify runs async and never blocks this call.
    */
+  /**
+   * Seconds of record time left on a deck's active record target, or null
+   * when the storage plane is unreadable. The capacity guard reads this; the
+   * storage watch (600 s alert) reads the same field.
+   */
+  _remainingRecordTimeSec(session) {
+    const ws = session.state?.media?.workingset;
+    if (!Array.isArray(ws)) return null;
+    const entry = ws.find((e) => e && e.activeDisk) ?? ws[0] ?? null;
+    const secs = entry?.remainingRecordTime;
+    return Number.isFinite(secs) ? secs : null;
+  }
+
   async stopAll({ perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS, verifyDelayMs = 4000 } = {}) {
     this._stopWatcher();
     const sessions = [...this.sessions.values()]; // everyone — no solo filter (R-31)
