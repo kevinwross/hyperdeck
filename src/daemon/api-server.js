@@ -372,6 +372,31 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
         const tags = orchestrator.tagManager ? orchestrator.tagManager.list({ match: match || null }) : [];
         return sendJson(res, 200, buildSelectorTree(takes, tags));
       }
+      // Debugging surface: read-only tail of the event store — the durable
+      // decision log (takes, tags, gate verdicts, audit events), watchable
+      // live without opening the JSONL or holding a WS connection.
+      if (pathname === '/api/events') {
+        if (!orchestrator.eventStore) throw new Error('events require persistence (eventStore+eventId)');
+        const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        const sinceRaw = qs.get('since');
+        const limitRaw = qs.get('limit');
+        const since = sinceRaw === null || sinceRaw === '' ? 0 : Number(sinceRaw);
+        if (!Number.isInteger(since) || since < 0) throw new Error('since must be a non-negative integer');
+        let limit = 0;
+        if (limitRaw !== null && limitRaw !== '') {
+          limit = Number(limitRaw);
+          if (!Number.isInteger(limit) || limit < 0 || limit > 1000) throw new Error('limit must be 0..1000');
+        }
+        const events = await orchestrator.eventStore.readSince(orchestrator.eventId, since, limit);
+        return sendJson(res, 200, {
+          eventId: orchestrator.eventId,
+          since,
+          limit,
+          count: events.length,
+          lastSeq: events.length > 0 ? events[events.length - 1].seq : since,
+          events,
+        });
+      }
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: `no route: ${pathname}` });
     } catch (e) {
       // Command failures are answers, not crashes: 400 with the reason.

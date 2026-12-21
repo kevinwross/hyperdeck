@@ -2,11 +2,14 @@
 // state + deck-state, and the M1 read-only stance (POST → 405).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startFakeFleet } from '../tools/fake-deck-server.js';
 import { FleetOrchestrator } from '../src/daemon/fleet-orchestrator.js';
 import { createApiServer } from '../src/daemon/api-server.js';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { EventStore } from '../src/daemon/event-store.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const UI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui');
@@ -143,4 +146,55 @@ test('GET /api/audit returns the bounded request ring with method, path, status,
   assert.equal(entry.status, 200);
   assert.ok(entry.durationMs >= 0);
   assert.ok(!Number.isNaN(Date.parse(entry.ts)), 'ts is ISO');
+});
+
+test('GET /api/events tails the event store, scoped and validated (task-6)', async (t) => {
+  const fleet = await startFakeFleet({ decks: 2 });
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+
+  // Persistence-less server refuses loudly (events are durable-state only).
+  const bareOrch = new FleetOrchestrator({ roster, mode: 'simulate' });
+  const bareApi = createApiServer({ orchestrator: bareOrch, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const bareAddr = await bareApi.listen();
+  t.after(async () => {
+    await bareApi.close();
+    await bareOrch.stop();
+    await fleet.stop();
+  });
+  await bareOrch.start();
+  const bare = await fetch(`http://127.0.0.1:${bareAddr.port}/api/events`);
+  assert.equal(bare.status, 400);
+  assert.match((await bare.json()).error, /persistence/);
+
+  // With persistence: the tail answers since/limit/lastSeq and validates.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-tail-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const orchestrator = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'tail-test' });
+  const api = createApiServer({ orchestrator, uiDir: UI_DIR, host: '127.0.0.1', port: 0 });
+  const addr = await api.listen();
+  t.after(async () => {
+    await api.close();
+    await orchestrator.stop();
+  });
+  await orchestrator.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  await eventStore.append('tail-test', 'gate-verdict', { verdict: 'proceed' });
+  await eventStore.append('tail-test', 'tag-added', { tag: { label: 'x' } });
+  await eventStore.append('tail-test', 'gate-verdict', { verdict: 'abort' });
+
+  const all = await (await fetch(`${base}/api/events?since=0`)).json();
+  assert.equal(all.count, 3);
+  assert.equal(all.lastSeq, 3);
+  assert.deepEqual(all.events.map((e) => e.type), ['gate-verdict', 'tag-added', 'gate-verdict']);
+  const tail = await (await fetch(`${base}/api/events?since=2`)).json();
+  assert.equal(tail.count, 1);
+  const capped = await (await fetch(`${base}/api/events?since=0&limit=2`)).json();
+  assert.equal(capped.count, 2);
+  assert.equal(capped.lastSeq, 2);
+  const bad = await fetch(`${base}/api/events?since=abc`);
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /since/);
 });

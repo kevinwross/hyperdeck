@@ -95,3 +95,18 @@ test('event-store: invalid ids and corrupt lines fail loudly', async (t) => {
   assert.deepEqual(await store.readAll('missing-event'), []);
   assert.deepEqual(await new EventStore({ dir: path.join(dir, 'nope') }).listEvents(), []);
 });
+test('event-store readSince tails by seq with a limit (task-6)', async (t) => {
+  const dir = await tmpDir();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new EventStore({ dir });
+  await store.append('tail-ev', 'a', { i: 1 });
+  await store.append('tail-ev', 'b', { i: 2 });
+  await store.append('tail-ev', 'c', { i: 3 });
+  const all = await store.readSince('tail-ev', 0);
+  assert.deepEqual(all.map((r) => r.seq), [1, 2, 3]);
+  const tail = await store.readSince('tail-ev', 2);
+  assert.deepEqual(tail.map((r) => r.type), ['c']);
+  const capped = await store.readSince('tail-ev', 0, 2);
+  assert.deepEqual(capped.map((r) => r.type), ['a', 'b']);
+  assert.deepEqual(await store.readSince('missing-ev', 0), []);
+});

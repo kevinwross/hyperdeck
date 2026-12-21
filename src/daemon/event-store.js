@@ -91,6 +91,18 @@ export class EventStore {
   }
 
   /** List event ids present in the store (sorted). */
+  /**
+   * Tail read: records with seq > `since`, oldest first, capped at `limit`
+   * (0 = uncapped). Missing event → []. Corrupt lines throw exactly like
+   * readAll (fail loud). Backs the read-only /api/events tail.
+   */
+  async readSince(eventId, since = 0, limit = 0) {
+    const all = await this.readAll(eventId);
+    const out = all.filter((r) => r.seq > since);
+    return limit > 0 ? out.slice(0, limit) : out;
+  }
+
+  /** List event ids present in the store (sorted). */
   async listEvents() {
     let entries;
     try {
