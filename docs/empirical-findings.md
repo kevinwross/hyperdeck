@@ -438,18 +438,22 @@ the footage exists. Untested on hardware (151's inactive disk is empty).
 
 ## 19. TC soak re-run + NTP/clock mechanism dig (T6.6 / E-18) — 2026-12-21
 
-**Soak re-run** (Kevin's follow-up to §13's 60 s window): 120 samples × 5 s (10 min),
-read-only, live fleet on fw 9.0.2, internal-clock deck .151 (off-chain proxy) vs the
-TC master. Internal-clock deltas: min −9 / max 7 / mean 0.0 frames; drift over the
-window +1 fr. Chain slaves stayed within ±11 fr — the ±7–11 fr excursions are
-read-timing transients (four single-threaded servers sampled near-simultaneously),
-not clock drift: means sit at 0.0 / −1.8 / −0.9 fr. Acceptance margin is 3 keyframe
-slots (GOP = 1 s ⇒ ~180 fr @60): **pass with ~20× margin**, and the clock holds over
-the window as §13 predicted. Probe note: the first 30-min attempt wedged on a hung
-REST socket (a per-sample 15 s deadline was added, commit cb96bf7); a second attempt
-ended early at 78 samples for an unidentified reason; this run completed 120/120.
-A multi-hour soak remains open if a longer hold confirmation is wanted — the 10-min
-window is the re-run that closes T6.6.
+**Soak re-run** (Kevin's follow-up to §13's 60 s window), two complete runs on the
+hardened probe, read-only, live fleet on fw 9.0.2, internal-clock deck .151
+(off-chain proxy) vs the TC master:
+- 120 samples × 5 s (10 min): internal deltas min −9 / max 7 / mean 0.0 frames;
+  drift over window +1 fr.
+- 360 samples × 5 s (30 min): min −13 / max 25 / mean 0.1 frames; drift +0 fr.
+
+Chain slaves stayed within ±26 fr in both runs — the excursions are read-timing
+transients (four single-threaded servers sampled near-simultaneously), not clock
+drift: means sit at 0.0 / −1.9 / −1.0 fr. Acceptance margin is 3 keyframe slots
+(GOP = 1 s ⇒ ~180 fr @60): **pass with ~7–20× margin depending on run**, and the
+clock holds over a 30× longer window than §13's. Probe note: the first 30-min
+attempt wedged on a hung REST socket (a per-sample 15 s deadline was added, commit
+cb96bf7); an earlier mid-run log read suggesting a second attempt ended early at
+78 samples was a misread — that run completed all 360 samples. A multi-hour soak
+remains open if a longer hold confirmation is wanted.
 
 **NTP/clock dig** (E-18): eleven candidate clock/NTP paths probed on the live master's
 REST surface — all 404 on fw 9.0.2, re-confirming §9's "no clock/NTP control in either
