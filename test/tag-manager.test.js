@@ -174,6 +174,50 @@ test('export m3u8 playlist: chronological spans + take files', async (t) => {
   assert.equal(lines[3], '#EXTINF:2.00,second');
 });
 
+test('export m3u8: spans divide by the deck rate, not a hardcoded 60', async (t) => {
+  const { tm } = await fixture(t);
+  const take = {
+    takeName: 'ev_r1_3_1', matchId: '3', startTc: '00:10:00:00', status: 'verified',
+    startedAt: '2026-12-08T12:00:00.000Z', commandedDurationSec: 10,
+    decks: [{ uniqueId: 'uid-c', expectedFile: 'ev_r1_3_1_C.mp4', frameCount: 300, fps: 29.97 }],
+  };
+  await tm.capture({ take, absTc: '00:10:05:00', label: 'first', source: TAG_SOURCES.REVIEW, fps: 29.97 });
+  await tm.capture({ take, absTc: '00:10:10:00', label: 'second', source: TAG_SOURCES.REVIEW, fps: 29.97 });
+  const ex = await tm.export({ format: 'm3u8', takes: [take] });
+  // Offsets at 29.97: first = 149.85 fr, second = 299.7 fr. Span
+  // first→second = 149.85/29.97 = 5.00 s (a hardcoded 60 reads 2.50 s);
+  // second→take end (300 verified frames) = 0.3/29.97 ≈ 0.01 s.
+  const lines = ex.content.trim().split('\n');
+  assert.equal(lines[1], '#EXTINF:5.00,first');
+  assert.equal(lines[2], 'ev_r1_3_1.mp4');
+  assert.equal(lines[3], '#EXTINF:0.01,second');
+});
+
+test('export m3u8: the take-end estimate uses the deck rate; no known rate → #EXTINF:-1', async (t) => {
+  const { tm } = await fixture(t);
+  // No verified frame count → the end is the commanded duration at the deck
+  // rate: round(10 × 29.97) = 300 fr; offset 0 → 300/29.97 = 10.01 s
+  // (a hardcoded 60 reads 600/60 = 10.00).
+  const takeEst = {
+    takeName: 'ev_r1_4_1', matchId: '4', startTc: '00:20:00:00', status: 'recording',
+    startedAt: '2026-12-08T13:00:00.000Z', commandedDurationSec: 10,
+    decks: [{ uniqueId: 'uid-d', expectedFile: 'ev_r1_4_1_D.mp4', frameCount: null, fps: 29.97 }],
+  };
+  await tm.capture({ take: takeEst, absTc: '00:20:00:00', label: 'start', source: TAG_SOURCES.REVIEW, fps: 29.97 });
+  const ex = await tm.export({ format: 'm3u8', takes: [takeEst] });
+  assert.match(ex.content, /^#EXTINF:10\.01,start$/m);
+
+  // No deck reports a rate → the end is unknown: the last tag keeps the
+  // m3u8 unknown-duration marker rather than a silent 60 fps guess.
+  const takeNoFps = {
+    ...takeEst, takeName: 'ev_r1_5_1', matchId: '5',
+    decks: [{ uniqueId: 'uid-e', expectedFile: 'ev_r1_5_1_E.mp4', frameCount: null, fps: null }],
+  };
+  await tm.capture({ take: takeNoFps, absTc: '00:30:00:00', label: 'x', source: TAG_SOURCES.REVIEW, fps: 29.97 });
+  const ex2 = await tm.export({ format: 'm3u8', takes: [takeNoFps] });
+  assert.match(ex2.content, /^#EXTINF:-1,x$/m);
+});
+
 test('export surfaces the recording disk (field round 13): csv column, json stamps, m3u8 comment', async (t) => {
   const { tm } = await fixture(t);
   const take = structuredClone(takeA);

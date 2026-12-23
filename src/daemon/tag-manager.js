@@ -346,8 +346,14 @@ export class TagManager extends EventEmitter {
       // a playlist reader knows which physical disk to mount.
       const disks = diskLabelsOfTake(take);
       if (disks.length > 0) lines.push(`# footage on: ${disks.join(' · ')}`);
-      // Take end in frames (for the last tag's duration): verified frame counts
-      // at each deck's rate, else the commanded duration.
+      // Span math is in frames, so every division uses the take's deck rate —
+      // a hardcoded 60 mis-sizes spans on a 29.97 fleet. The rate is the
+      // first deck that reports one.
+      const takeFps = (take?.decks ?? []).find((d) => Number.isFinite(d?.fps) && d.fps > 0)?.fps ?? null;
+      // Take end in frames (for the last tag's duration): verified frame
+      // counts, else the commanded duration at the take rate. No rate known →
+      // no estimate → the last tag keeps #EXTINF:-1 (the m3u8 unknown-
+      // duration marker), never a silent 60 fps guess.
       let endFrames = null;
       if (take) {
         let maxFrames = 0, fps = null;
@@ -358,16 +364,18 @@ export class TagManager extends EventEmitter {
           }
         }
         if (maxFrames && fps) endFrames = maxFrames;
-        else if (take.commandedDurationSec) endFrames = Math.round(take.commandedDurationSec * 60);
+        else if (take.commandedDurationSec && takeFps !== null) {
+          endFrames = Math.round(take.commandedDurationSec * takeFps);
+        }
       }
       for (let i = 0; i < takeTags.length; i++) {
         const t = takeTags[i];
         let dur = -1;
-        if (t.offsetFrames !== null) {
+        if (t.offsetFrames !== null && takeFps !== null) {
           if (i + 1 < takeTags.length && takeTags[i + 1].offsetFrames !== null) {
-            dur = (takeTags[i + 1].offsetFrames - t.offsetFrames) / 60;
+            dur = (takeTags[i + 1].offsetFrames - t.offsetFrames) / takeFps;
           } else if (endFrames !== null) {
-            dur = Math.max(0, (endFrames - t.offsetFrames) / 60);
+            dur = Math.max(0, (endFrames - t.offsetFrames) / takeFps);
           }
         }
         const title = t.label || t.takeFile || t.takeId;
