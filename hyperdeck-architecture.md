@@ -190,23 +190,21 @@ Durable append-only store (JSONL via `node:fs` initially; SQLite optional later)
 hyperdeck/
   src/
     daemon/
-      index.js               entry; modes: armed | simulate | dry-run
+      index.js               entry; modes: armed | simulate
       deck-session.js        Ethernet + REST per deck
-      fleet-orchestrator.js  fan-out, gates, solo/auto-fleet, fleet-mode
+      fleet-orchestrator.js  fan-out, gates, solo/auto-fleet, fleet-mode + per-deck legality (D-13)
       tc-monitor.js          background health/lockstep
       take-manager.js        takes, normalization, post-take verify
       tag-manager.js         tags, scoping, export
       settings-store.js      profiles, save/load
       event-store.js         persistence + recovery
       fms-adapter.js         + fms-mock.js
-      api-server.js          HTTP + WS, single-writer, auth
+      api-server.js          HTTP + WS, single-writer
       log.js                 structured JSON logging (levels + categories)
       audit-log.js
-      state-machines.js      per-deck + fleet modes + legality
-      naming.js              take name + mac4 suffix/strip
     ui/                      static, served; port of merged prototype
       index.html  app.js  styles.css
-    shared/                  TC math, naming, constants, ws-server (minimal RFC 6455;
+    shared/                  naming, position-map, selector-model, ui-model, tc, ws-server (minimal RFC 6455;
                              Node ships a WS client but no server — zero-dep constraint)
                              (used by daemon + UI + tests)
   test/                      node:test unit tests
