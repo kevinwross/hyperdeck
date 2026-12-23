@@ -205,3 +205,33 @@ test('fault injection: refuse, unconfirmed record, and slow responses (task-18)'
     assert.equal(rr.status, 400, 'boot-level faults reach every deck');
   }
 });
+
+test('fake fleet: format prepare validates the 1-based slot id and the two-step confirm round-trips', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const eth = await ethConnect('127.0.0.1', deck.ethPort);
+  t.after(() => eth.close());
+
+  // Slot id is mandatory and 1-based (slot id N is working-set index N-1);
+  // the fake refuses bad ids like the deck instead of papering over them.
+  const refusals = [
+    ['format: slot id: 0 prepare: exFAT name: X', /error: invalid slot id: 0/],
+    ['format: slot id: -1 prepare: exFAT name: X', /error: invalid slot id: -1/],
+    ['format: slot id: abc prepare: exFAT name: X', /error: invalid slot id: abc/],
+    ['format: prepare: exFAT name: X', /error: missing slot id/],
+  ];
+  for (const [cmd, re] of refusals) {
+    assert.match(await eth.send(cmd), re, `refused: ${cmd}`);
+  }
+
+  // Valid prepare → token → confirm → ok.
+  const prep = await eth.send('format: slot id: 1 prepare: exFAT name: HYPERDECK');
+  const token = /token: (\S+)/.exec(prep)?.[1];
+  assert.ok(token, `prepare returns a token: ${prep}`);
+  assert.match(await eth.send(`format: confirm: ${token}`), /status: ok/);
+
+  // An unknown token is refused (protocol behavior, not a new rule).
+  assert.match(await eth.send('format: confirm: nope'), /error: invalid token/);
+});
+

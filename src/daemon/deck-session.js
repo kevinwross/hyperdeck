@@ -646,8 +646,15 @@ export class DeckSession extends EventEmitter {
    * protocol: prepare the slot's card and receive the confirm token. A deck
    * that rejects the prepare throws (error: field); a prepare without a
    * token returns null so callers surface it instead of guessing.
+   * @param {number} slotId 1-based Ethernet slot id — slot id N is
+   *   working-set index N-1 (findings §17); there is no slot 0.
    */
-  async formatPrepare(slotId = 0, { filesystem = 'exFAT', volume = 'HYPERDECK' } = {}) {
+  async formatPrepare(slotId, { filesystem = 'exFAT', volume = 'HYPERDECK' } = {}) {
+    if (!Number.isInteger(slotId) || slotId < 1) {
+      throw new Error(
+        `formatPrepare: slot id must be a positive integer (1-based Ethernet slot id; slot id N is working-set index N-1), got ${JSON.stringify(slotId)}`
+      );
+    }
     const fields = this._checkedFields(await this.send(`format: slot id: ${slotId} prepare: ${filesystem} name: ${volume}`));
     return fields.token ?? null;
   }

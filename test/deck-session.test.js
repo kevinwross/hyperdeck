@@ -222,3 +222,27 @@ test('command ring records both planes with latency and reply summaries (task-16
 
   assert.equal(session.commandRing(2).length, 2, 'limit slices to the newest');
 });
+
+test('formatPrepare refuses slot ids outside the 1-based Ethernet slot range', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const session = makeSession(deck);
+  t.after(() => session.close());
+
+  // Validation precedes the wire: a bad id never reaches the deck — even on
+  // an unconnected session. Slot id N is working-set index N-1; slot 0 does
+  // not exist.
+  for (const bad of [0, -1, 1.5, '1', undefined, null]) {
+    await assert.rejects(session.formatPrepare(bad), /slot id/, `slot id ${String(bad)} must be refused`);
+  }
+
+  await session.connect();
+  const token = await session.formatPrepare(1);
+  assert.match(token ?? '', /^fmt-\d+$/, 'prepare returns the confirm token');
+  assert.ok(
+    deck.receivedCommands.some((c) => c.startsWith('format: slot id: 1 prepare:')),
+    'the wire command carries the 1-based slot id',
+  );
+});
+

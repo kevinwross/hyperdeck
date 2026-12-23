@@ -386,6 +386,14 @@ class FakeDeck {
         return 'format confirm:\nstatus: ok\n';
       }
       if (!/prepare:/.test(cmd)) return 'format prepare:\nerror: missing prepare (162)\n';
+      // Slot id is mandatory and 1-based (slot id N is working-set index
+      // N-1): a missing, non-numeric, or non-positive id is a protocol
+      // error the fake must reject like the deck does, not paper over.
+      const slotM = /slot id:\s*(\S+)/.exec(cmd);
+      const slot = slotM ? Number(slotM[1]) : NaN;
+      if (!slotM || !Number.isInteger(slot) || slot < 1) {
+        return `format prepare:\nerror: ${slotM ? `invalid slot id: ${slotM[1]}` : 'missing slot id'}\n`;
+      }
       const token = `fmt-${++this._formatSeq}`;
       this._formatTokens.add(token);
       return `format prepare:\ntoken: ${token}\n`;
