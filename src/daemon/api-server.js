@@ -15,7 +15,12 @@
 //                     fleet-mode, fleet-event (incl. tag-*, rejoin, fms-*),
 //                     tag-error
 // Command POSTs submit intents; the orchestrator validates and writes.
-// Auth/PIN (D-15, R-49) lands in M6.
+// Auth (R-49/D-15) is unimplemented — access control is deferred past v1
+// (D-24 in hyperdeck-plan.md): no PIN, no Authorization handling, no Origin
+// check. The bind address is the only gate — a non-loopback --host exposes
+// every route, destructive ones included, to anyone who can reach the port.
+// (The maintenance format's typed confirmation guards accidents, not
+// callers.)
 //
 // Bind address is explicit (R-49): default 127.0.0.1.
 import http from 'node:http';
@@ -180,7 +185,9 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
   });
 
   // Command routes (M3+): clients submit intents; the orchestrator is the
-  // single writer to decks (D-20). Auth/PIN (D-15, R-49) lands in M6.
+  // single writer to decks (D-20). No auth gates these routes (R-49 access
+  // control deferred past v1 — D-24 in hyperdeck-plan.md); the bind address
+  // is the only gate.
   const fleetRoutes = {
     '/api/fleet/record': (body) => orchestrator.recordAll({ ...body, actor: 'rest' }),
     '/api/fleet/stop': (body) => orchestrator.stopAll({ ...body, actor: 'rest' }),
