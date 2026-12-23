@@ -281,6 +281,57 @@ test('settings API: masked GET, validated PUT, orchestrator re-derivation', asyn
   assert.deepEqual((await r.json()).restartRequired, ['tcMasterDeckId']);
 });
 
+test('settings API: malformed decks/tagLabels are refused loudly; nothing persists', async (t) => {
+  const { base, dir } = await boot(t);
+  const file = path.join(dir, 'settings.json');
+  await put(base, '/api/settings', { eventName: 'seed' });
+  const before = await fs.readFile(file, 'utf8');
+
+  // A decks entry must carry what the DeckSession constructor refuses to boot
+  // without — a typo'd roster used to persist and crash the next --armed boot
+  // instead of being refused here (the review's `{decks: [{}]}` repro).
+  let r = await put(base, '/api/settings', { decks: [{}] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks\[0\]\.host/);
+  r = await put(base, '/api/settings', { decks: [{ host: '', ethPort: 9000, restPort: 80 }] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks\[0\]\.host/);
+  r = await put(base, '/api/settings', { decks: [{ host: 'h', ethPort: 0, restPort: 80 }] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks\[0\]\.ethPort/);
+  r = await put(base, '/api/settings', { decks: [{ host: 'h', ethPort: '9000', restPort: 80 }] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks\[0\]\.ethPort/);
+  r = await put(base, '/api/settings', { decks: [{ host: 'h', ethPort: 9000, restPort: 70000 }] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks\[0\]\.restPort/);
+  r = await put(base, '/api/settings', { decks: 'nope' });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.decks/);
+
+  // tagLabels: one label per preset slot (six) — the count is the cap.
+  r = await put(base, '/api/settings', { tagLabels: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.tagLabels/);
+  r = await put(base, '/api/settings', { tagLabels: ['a', 2] });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /settings\.tagLabels\[1\]/);
+
+  // Every refusal left the saved profile untouched — validation precedes the
+  // load/merge/save.
+  assert.equal(await fs.readFile(file, 'utf8'), before);
+
+  // The boundary cases still save: exactly six labels, and a deck entry with
+  // the constructor's shape (uniqueId optional — confirmed on resync).
+  r = await put(base, '/api/settings', { tagLabels: ['a', 'b', 'c', 'd', 'e', 'f'] });
+  assert.equal(r.status, 200);
+  r = await put(base, '/api/settings', { decks: [{ host: '10.0.0.5', ethPort: 9000, restPort: 80, name: 'cam-1' }] });
+  assert.equal(r.status, 200);
+  const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.deepEqual(stored.tagLabels, ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.equal(stored.decks[0].host, '10.0.0.5');
+});
+
 // ---- Deck TC-input telemetry (read-only bench-verified primitive) ----
 
 test('deck session: configuration read feeds state.tcInput (fake deck mirrors the bench fields)', async (t) => {

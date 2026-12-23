@@ -32,6 +32,7 @@ import { NOOP_LOGGER } from './log.js';
 import { buildSelectorTree } from '../shared/selector-model.js';
 import { readAuditRecords } from './audit-log.js';
 import { EventStore } from './event-store.js';
+import { PRESET_COUNT } from './tag-manager.js';
 import { tcToFrames, formatFrames } from '../shared/tc.js';
 
 const MIME = {
@@ -54,13 +55,49 @@ const MIME = {
  *   sanctioned dependency (src/ui → src/shared) at runtime. .js only.
  */
 /** Settings key/type validation for PUT /api/settings (M5.5). Unknown keys
- *  are refused loudly — a typo'd key must never silently do nothing. */
+ *  are refused loudly — a typo'd key must never silently do nothing. A
+ *  validator returns `true` when the value is acceptable, or the error
+ *  message to surface when it is not; misconfiguration stops here, before
+ *  the patch is merged or persisted. */
 const SETTINGS_FIELDS = {
-  decks: (v) => Array.isArray(v),
+  // decks: the armed roster — index.js boots a DeckSession per entry. The
+  // constructor refuses an entry without host/ethPort/restPort only at boot
+  // time; refuse it at PUT time instead, naming the entry and field, so a
+  // typo never waits for the next restart to surface. uniqueId stays
+  // optional (confirmed from `device info` on resync; the orchestrator keys
+  // a missing one by name, then host:port). Extra fields pass through.
+  decks: (v) => {
+    if (!Array.isArray(v)) return 'settings.decks: expected an array of deck entries';
+    for (let i = 0; i < v.length; i++) {
+      const d = v[i];
+      if (typeof d !== 'object' || d === null || Array.isArray(d)) {
+        return `settings.decks[${i}]: expected an object (got ${JSON.stringify(d)})`;
+      }
+      if (typeof d.host !== 'string' || d.host === '') {
+        return `settings.decks[${i}].host: expected a non-empty string (got ${JSON.stringify(d.host)})`;
+      }
+      for (const p of ['ethPort', 'restPort']) {
+        if (!Number.isInteger(d[p]) || d[p] < 1 || d[p] > 65535) {
+          return `settings.decks[${i}].${p}: expected an integer 1..65535 (got ${JSON.stringify(d[p])})`;
+        }
+      }
+    }
+    return true;
+  },
   eventId: (v) => v === null || typeof v === 'string',
   tcMasterDeckId: (v) => v === null || typeof v === 'string',
   fileListReferenceDeckId: (v) => v === null || typeof v === 'string',
-  tagLabels: (v) => Array.isArray(v) && v.every((l) => typeof l === 'string'),
+  // tagLabels: one label per preset slot (PRESET_COUNT) — the count is the
+  // cap; a seventh label has no preset button to capture into.
+  tagLabels: (v) => {
+    if (!Array.isArray(v)) return 'settings.tagLabels: expected an array of strings';
+    if (v.length > PRESET_COUNT) {
+      return `settings.tagLabels: at most ${PRESET_COUNT} labels (one per preset slot), got ${v.length}`;
+    }
+    const bad = v.findIndex((l) => typeof l !== 'string');
+    if (bad !== -1) return `settings.tagLabels[${bad}]: expected a string (got ${JSON.stringify(v[bad])})`;
+    return true;
+  },
   preRollSec: (v) => Number.isFinite(v) && v >= 0,
   speedPresets: (v) => Array.isArray(v) && v.every((n) => Number.isFinite(n)),
   playbackDefaultSpeed: (v) => Number.isFinite(v),
@@ -92,13 +129,19 @@ function validateSettingsPatch(patch) {
   for (const [k, v] of Object.entries(patch)) {
     const check = SETTINGS_FIELDS[k];
     if (!check) throw new Error(`unknown settings key: ${k} (known keys: ${Object.keys(SETTINGS_FIELDS).join(', ')})`);
-    if (!check(v)) throw new Error(`settings.${k}: invalid value ${JSON.stringify(v)}`);
+    const result = check(v);
+    if (result !== true) {
+      throw new Error(typeof result === 'string' ? result : `settings.${k}: invalid value ${JSON.stringify(v)}`);
+    }
   }
   if (patch.fms) {
     for (const [k, v] of Object.entries(patch.fms)) {
       const check = FMS_FIELDS[k];
       if (!check) throw new Error(`unknown settings.fms key: ${k} (known keys: ${Object.keys(FMS_FIELDS).join(', ')})`);
-      if (!check(v)) throw new Error(`settings.fms.${k}: invalid value ${JSON.stringify(v)}`);
+      const result = check(v);
+      if (result !== true) {
+        throw new Error(typeof result === 'string' ? result : `settings.fms.${k}: invalid value ${JSON.stringify(v)}`);
+      }
     }
   }
 }
