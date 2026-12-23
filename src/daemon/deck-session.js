@@ -243,6 +243,11 @@ export class DeckSession extends EventEmitter {
     try {
       await this._connectEth();
       this._reconnectAttempt = 0;
+      // Default the status BEFORE resync: resync reads the deck's transport
+      // status and overwrites this when the deck provides one — a deck that
+      // reconnects mid-recording must read RECORD, not be flattened to IDLE.
+      // IDLE survives only when the deck gave no status.
+      this.state.status = 'IDLE';
       await this.resync();
       const now = Date.now();
       this._diag.connectCount += 1;
@@ -253,7 +258,6 @@ export class DeckSession extends EventEmitter {
       }
       this._diag.connectedSinceMs = now;
       this.state.connected = true;
-      this.state.status = 'IDLE';
       this._emitState();
       this.startSlotPoller();
       this.emit('ready');

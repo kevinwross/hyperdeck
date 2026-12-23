@@ -323,3 +323,22 @@ test('the fps cache follows the deck input format and fpsEpoch marks every chang
   assert.equal(session.fpsEpoch, 2, 'a cache hit must not bump the epoch');
 });
 
+test('a deck that reconnects mid-recording keeps its deck-reported status', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const session = makeSession(deck);
+  t.after(() => session.close());
+  await session.connect();
+
+  await session.record('status-test');
+  await waitFor(() => deck.recording === true, { timeout: 5000 });
+
+  // Drop the socket: the auto-reconnect resyncs, and the fake reports
+  // `record` while rolling — the status must come back as RECORD, not be
+  // flattened to IDLE by the reconnect path.
+  deck.dropEthernet();
+  await waitFor(() => session.state.connected === false, { timeout: 5000 });
+  await waitFor(() => session.state.connected === true, { timeout: 10000 });
+  assert.equal(session.state.status, 'RECORD');
+});
