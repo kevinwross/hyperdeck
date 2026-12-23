@@ -48,6 +48,9 @@ const deckSnap = (orch, uid) => orch.snapshot().decks.find((d) => d.uniqueId ===
 test('solo masks fleet record, but fleet stop overrides solo (R-28/R-31)', async (t) => {
   const { orch, uids } = await bootOrchestrator(t);
   orch.setSolo(uids[0], true);
+  // Auto-fleet defaults ON (R-29): masking a deck from fleet commands now
+  // requires the explicit opt-out — see the default-ON test below.
+  orch.setAutoFleet(uids[0], false);
 
   const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
   assert.equal(rec.ok, true);
@@ -139,4 +142,49 @@ test('auto-fleet rejoins at seek and lands in the seek set (R-29)', async (t) =>
   const entry = seek.results.find((r) => r.uniqueId === uids[0]);
   assert.ok(entry, 'the rejoining deck is in the seek set');
   assert.equal(entry.ok, true, 'and the seek is frame-exact after rejoin');
+});
+
+test('auto-fleet defaults ON — a solo deck rejoins at record-start without an explicit toggle (R-29)', async (t) => {
+  const { orch, uids } = await bootOrchestrator(t);
+  orch.setSolo(uids[0], true);
+  assert.equal(orch.isAutoFleet(orch._findSession(uids[0])), true, 'unset auto-fleet reads ON');
+
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  assert.equal(rec.rolledCount, 3, 'the solo deck rejoined and participates');
+  assert.equal(deckSnap(orch, uids[0]).autoFleet, true, 'the snapshot reports the default');
+  await sleep(300);
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+
+  // An explicit opt-out is authoritative: the deck stays masked.
+  orch.setSolo(uids[0], true);
+  orch.setAutoFleet(uids[0], false);
+  const rec2 = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 2 });
+  assert.equal(rec2.rolledCount, 2, 'explicit auto-fleet false keeps the deck solo');
+  assert.equal(deckSnap(orch, uids[0]).solo, true, 'the opted-out deck stays solo');
+  await sleep(300);
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
+});
+
+test('pre-take gate spread is participant-scoped — a diverged solo TC cannot abort the take (finding 5)', async (t) => {
+  const { fleet, orch, uids } = await bootOrchestrator(t, { decks: 3 });
+  orch.setSolo(uids[0], true);
+  orch.setAutoFleet(uids[0], false); // stay solo for this test
+  fleet.decks[0].offsetTimecode(180); // ~3 s at 60 fps — advancing but diverged
+
+  // coldStart forces the two-sample path — the one that read the monitor's
+  // global spread (the manifesting bug: the freshness rollup freezes on
+  // spread failure and would mask it). The verdict is over the take's decks.
+  const rec = await orch.recordAll({
+    event: 'ev', round: 'r', match: 1, take: 1, coldStart: true, fullGateGapMs: 150,
+  });
+  assert.equal(rec.ok, true, `the diverged solo deck must not abort the take: ${rec.gate?.reason}`);
+  assert.equal(rec.rolledCount, 2, 'the two participants roll');
+  assert.equal(rec.gate.mode, 'full', 'the gate ran the two-sample path');
+  assert.ok(rec.gate.spreadSec === null || rec.gate.spreadSec < 1,
+    `participant spread must stay inside tolerance, got ${rec.gate.spreadSec}`);
+  await sleep(300);
+  await orch.stopAll({ verifyDelayMs: 50 });
+  await orch.takeManager.settle();
 });

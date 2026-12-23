@@ -203,7 +203,9 @@ export class FleetOrchestrator extends EventEmitter {
   }
 
   isAutoFleet(session) {
-    return this.autoFleet.get(this._uid(session)) === true;
+    // Default ON (plan §8.3 / R-29): a solo deck rejoins the fleet at the
+    // next synchronizing action unless the operator explicitly opts out.
+    return this.autoFleet.get(this._uid(session)) !== false;
   }
 
   /**

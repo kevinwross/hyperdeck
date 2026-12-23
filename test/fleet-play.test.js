@@ -157,6 +157,9 @@ test('solo masks fleet commands; fleet stop still reaches the solo deck (R-28/R-
   const { orch, uids } = await boot(t);
   orch.setSolo(uids[0], true);
   assert.equal(orch.isSolo(orch._findSession(uids[0])), true);
+  // Masking is the explicit opt-out under the plan's default-ON auto-fleet:
+  // a solo deck with auto-fleet left implicit rejoins at seek (D-23).
+  orch.setAutoFleet(uids[0], false);
 
   const seek = await orch.seekFleet({ tc: '00:00:00:00' });
   assert.equal(seek.results.length, 1, 'solo deck must not receive fleet seeks');
