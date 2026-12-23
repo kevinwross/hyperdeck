@@ -1,7 +1,7 @@
 # HyperDeck Fleet Controller — Implementation Plan & Status
 
-**Status:** M1–M5 + **M5.5 complete (gates passed; M5.5 gate 2026-12-09)**; debugging-surface program complete 2026-12-21; M6 (hardening) next.
-**Timestamp of this revision:** 2026-12-09T08:54:38-08:00 (America/Los_Angeles).
+**Status:** M1–M5 + **M5.5 complete (gates passed; M5.5 gate 2026-12-09)**; debugging-surface program complete 2026-12-21; **M6 tasks complete (T6.1–T6.7 closed 2026-12-21) — Gate M6 pending**: the gate test plan (fault-injection suite + rehearsal checklist + dress rehearsal with the producer) has not yet run as a whole.
+**Timestamp of this revision:** 2026-12-22.
 **Companions:** `hyperdeck-plan.md` (requirements R-IDs, decisions D-IDs, experiments E-IDs) · `hyperdeck-architecture.md` (module/state-machine/data contracts) · `AGENTS.local.md` (definition of done, targets, traps). This file owns **milestones, task acceptance, gates, and the running logs**.
 
 ---
@@ -181,4 +181,4 @@
 - Priority pass after the program (2026-12-21): daemon restarted on the current build with selftest green; hardware verification sweep clean (drift ≈ −314 ppm, gate probe proceed, selector top = CURRENT); stale degraded takes `_1_7`/`_1_8`/`_1_14` proven unrepairable — clips genuinely absent from deck enumeration (empirical findings §18); selector fixed so the recording take stays CURRENT and expanded while rolling; CI workflow added (first runs fail at workflow level with zero jobs — under investigation, banner needed from a logged-in session).
 - **Local platform runners replace GitHub CI (2026-12-21):** WSL Ubuntu 26.04 (x86_64) and Bitwhiz + Bitsplit (Pi 5, aarch64) all run the suite green at 1b3ed0c (164/164 each, Node 26.15.1). `ci.yml` removed: every main-branch run was rejected at workflow level with zero jobs for a reason invisible without a logged-in session (bisected to a content-shape rejection that does not reproduce on non-default branches), and the local runners give strictly more signal — full diagnostic access plus fleet connectivity for live-daemon checks. The declared platform targets (Linux x64, Pi ARM64) now have real records in AGENTS.local instead of a black box.
 - **Live daemon on the deployment host candidate (2026-12-21):** Bitwhiz (Pi 5, ARM64, Node 26.15.1) ran the daemon armed against the real fleet: selftest 4/4 green, 4/4 decks connected, gate proceed (freshness), one 8 s record cycle rolled 4/4 and stopped clean (no still-recording), take verified with the master clip present, decks returned IDLE. The local daemon was stopped first and restored after — single-writer discipline: one daemon owns the fleet. The deployment-host candidate is proven end-to-end.
-- Next action: **M6** (hardening: recovery, escalation, audit, capacity, conformance, NTP, a11y/docs), when Kevin greenlights. T6.1 (startup recovery) is first in line.
+- Next action: **Gate M6** — the task list is complete (T6.1–T6.7 closed 2026-12-21); the gate test plan (fault-injection suite + rehearsal checklist + dress rehearsal with the producer) must run green and be recorded in the gate log.
