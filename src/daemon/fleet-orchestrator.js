@@ -20,7 +20,7 @@ import { TakeManager, TAKE_STATUS } from './take-manager.js';
 import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
 import { deckClipName, mac4FromUniqueId } from '../shared/naming.js';
 import { TcTimelineMap, clipUsable } from '../shared/position-map.js';
-import { tcToFrames, formatFrames } from '../shared/tc.js';
+import { tcToFrames, formatFrames, lockstepSpreadSec } from '../shared/tc.js';
 import { NOOP_LOGGER } from './log.js';
 
 /** Per-deck ceiling for a fan-out command; the losing promise keeps running but is classified failed. */
@@ -1111,7 +1111,14 @@ export class FleetOrchestrator extends EventEmitter {
           return !e || e.health !== HEALTH.OK;
         })
         .map((s) => this._uid(s));
-      spreadSec = snap.lastSpreadSec;
+      // Participant-scoped (finding 5): the spread measures the decks this
+      // take rolls on. A solo deck with a diverged chain must not poison the
+      // verdict — the health filter mirrors sampleOnce (OK/UNKNOWN count).
+      spreadSec = lockstepSpreadSec(participants.map((s) => {
+        const e = snap.decks.find((d) => d.uniqueId === this._uid(s));
+        const readable = e && (e.health === HEALTH.OK || e.health === HEALTH.UNKNOWN);
+        return { seconds: readable ? e.seconds : null };
+      }));
     } else {
       mode = 'full';
       const { first, second } = await this.monitor.sampleTwice({ gapMs: fullGateGapMs });
@@ -1127,7 +1134,16 @@ export class FleetOrchestrator extends EventEmitter {
         const advancing = a && b && a.seconds !== null && b.seconds !== null && b.seconds > a.seconds;
         if (!readable(a) || !readable(b) || !advancing) badDecks.push(uid);
       }
-      spreadSec = second.lockstep.spreadSec;
+      // Participant-scoped (finding 5): sampleTwice samples every session
+      // including solo decks; the gate's spread is over the take's decks only.
+      const participantUids = new Set(participants.map((s) => this._uid(s)));
+      spreadSec = lockstepSpreadSec(
+        second.results
+          .filter((r) => participantUids.has(r.uniqueId))
+          .map((r) => ({
+            seconds: r.health === HEALTH.OK || r.health === HEALTH.UNKNOWN ? r.seconds : null,
+          }))
+      );
     }
 
     const toleranceSec = this.monitor.toleranceSec;
