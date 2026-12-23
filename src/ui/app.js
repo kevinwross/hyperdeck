@@ -266,8 +266,11 @@ function renderFleetControl() {
     : 'PLAY needs the current take verified (record + stop + verify first)';
   els.btnAutoStop.className = 'fcbtn' + (auto.on ? ' autostop-active' : '');
   els.autoStopSub.textContent = auto.on ? 'on' : 'off';
-  els.btnAdd10.className = 'fcbtn' + (auto.on && auto.budgetSec != null ? '' : ' disabled');
-  els.btnAdd10.title = auto.on && auto.budgetSec != null ? 'Extend the auto-stop budget by 10 s' : 'AUTO STOP has no budget to extend (set a duration in MENU)';
+  const add10Usable = auto.on && auto.budgetSec != null;
+  els.btnAdd10.className = 'fcbtn' + (add10Usable ? '' : ' disabled');
+  els.btnAdd10.title = add10Usable ? 'Extend the auto-stop budget by 10 s' : 'AUTO STOP has no budget to extend (set a duration in MENU)';
+  if (add10Usable) els.btnAdd10.removeAttribute('aria-disabled');
+  else els.btnAdd10.setAttribute('aria-disabled', 'true');
   els.btnFms.className = 'fcbtn' + (fmsState?.armed ? ' armed' : '');
   els.fmsSub.textContent = fmsState?.armed ? 'armed' : 'off';
 
@@ -875,9 +878,9 @@ function buildDeckCard(deck, s) {
         <div class="dbtn" data-act="rec" tabindex="0" role="button"><span class="ic">●</span>Rec</div>
         <div class="dbtn disabled" data-act="search" tabindex="0" role="button" aria-disabled="true" title="Per-deck clip list deferred (R-09, D-19)">Search</div>
         <div class="dbtn" data-act="back" tabindex="0" role="button"><span class="ic">|◀</span>Back</div>
-        <div class="dbtn" data-act="fwd" tabindex="0" role="button"><span class="ic">▶|</span>Fwd</div>
-      <div class="dbtn" data-act="menu">Menu</div>
-      <div class="dbtn disabled" data-act="set" title="Set purpose TBD (plan §6.2)">Set</div>
+      <div class="dbtn" data-act="fwd" tabindex="0" role="button"><span class="ic">▶|</span>Fwd</div>
+      <div class="dbtn" data-act="menu" tabindex="0" role="button">Menu</div>
+      <div class="dbtn disabled" data-act="set" tabindex="0" role="button" aria-disabled="true" title="Set purpose TBD (plan §6.2)">Set</div>
     </div>
 
     <div class="lcd-zone">
@@ -1224,6 +1227,8 @@ function updateDeckCard(card, deck, s) {
     if (act === 'menu') { b.classList.remove('disabled'); b.title = 'Device configuration popup'; continue; }
     if (act === 'search' || act === 'set') continue; // disabled by design (titles set at build)
     b.classList.toggle('disabled', !usable);
+    if (usable) b.removeAttribute('aria-disabled');
+    else b.setAttribute('aria-disabled', 'true');
     b.title = usable
       ? `Solo deck: ${act} is live (D-13)`
       : (deck.uniqueId ? 'Status-only on fleet decks (D-13) — solo to enable' : 'Waiting for unique id');
@@ -1243,6 +1248,8 @@ function updateDeckCard(card, deck, s) {
 
   for (const b of card.speeds) {
     b.classList.toggle('disabled', !usable);
+    if (usable) b.removeAttribute('aria-disabled');
+    else b.setAttribute('aria-disabled', 'true');
     b.title = usable ? `Play this solo deck at ${b.dataset.speed}` : 'Speed presets are solo-only (plan §4.2)';
   }
 }

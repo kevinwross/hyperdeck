@@ -38,8 +38,13 @@ record in `AGENTS.local.md`.
 
 ## Accessibility
 
-The controls are focusable and keyboard-activable (tab + Enter/Space), focus is
-visibly outlined, state cues pair color with text or glyphs (status lights,
-badges, SD percentages), the toast channel carries `aria-live="polite"`, and the
-jog wheel steps are normalized (forward +1 frame, backward −1 keyframe). The
+The fleet-bar and deck-card controls — transport, FMS, AUTO STOP, +10 s, MENU,
+SET, SOLO / AUTO-FLEET, speed presets — are keyboard-focusable and activatable
+with Enter/Space; dialog and export controls are native `<button>` elements.
+Focus is visibly outlined, disabled refusals pair a tooltip reason with
+`aria-disabled`, and state cues pair color with text or glyphs (status lights,
+badges, SD percentages). The toast channel carries `aria-live="polite"`, and
+the jog wheel steps are normalized (forward +1 frame, backward −1 keyframe).
+The shuttle and jog tracks are pointer surfaces — drag or wheel, not
+keyboard-activatable — and grey out with a tooltip reason on fleet decks. The
 manual checklist lives in `hyperdeck-impl.md` under T6.7.
