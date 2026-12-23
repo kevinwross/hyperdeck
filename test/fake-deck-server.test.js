@@ -235,3 +235,21 @@ test('fake fleet: format prepare validates the 1-based slot id and the two-step 
   assert.match(await eth.send('format: confirm: nope'), /error: invalid token/);
 });
 
+test('fake fleet: clip records and inputVideoFormat carry the deck video format', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const base = `http://127.0.0.1:${deck.restPort}/control/api/v1`;
+  deck.videoFormat = '1920x1080p29.97';
+
+  await fetch(`${base}/transports/0/record`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recording: true, clipName: 'fmt-test' }),
+  });
+  await fetch(`${base}/transports/0/stop`, { method: 'POST' });
+  const clips = await (await fetch(`${base}/clips`)).json();
+  assert.equal(clips.clips[0].videoFormat.name, '1920x1080p29.97');
+
+  const fmt = await (await fetch(`${base}/transports/0/inputVideoFormat`)).json();
+  assert.equal(fmt.inputVideoFormat.name, '1920x1080p29.97');
+});

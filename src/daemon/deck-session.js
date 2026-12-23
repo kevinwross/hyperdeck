@@ -131,6 +131,12 @@ export class DeckSession extends EventEmitter {
     this._reconnectAttempt = 0;
     this._slotTimer = null;
     this._cmdRing = []; // debug ring (task-16): last N commands + replies
+    // fps cache + change epoch: getFps() caches the resolved input rate and
+    // resync() re-reads it; fpsEpoch increments on every resolved-rate
+    // change so long-running consumers (tc-monitor) detect format changes
+    // without polling.
+    this._fps = null;
+    this.fpsEpoch = 0;
     // Session diagnostics (task-9): the reconnect record a flapping network
     // leaves behind — connect count, attempts, last error, scheduled
     // reconnects, and the current socket's uptime — inspectable after the
@@ -432,6 +438,16 @@ export class DeckSession extends EventEmitter {
       this.state.tcInput = null;
       this.state.fileFormat = null;
     }
+    // Re-read the input format here: a rate change must invalidate the
+    // getFps() cache (recording follows the INPUT rate — a stale cache
+    // mis-lands positioning math). A failed read is not fatal: the cached
+    // rate survives and fpsEpoch stays put.
+    try {
+      const fps = fpsFromFormatName(await this.getInputVideoFormat());
+      if (fps) this._setFps(fps);
+    } catch {
+      // REST unreachable is not fatal for Ethernet resync; cache survives.
+    }
     // Verify recording state over REST too (Ethernet status may lag).
     try {
       const rec = await this.getRecord();
@@ -599,18 +615,27 @@ export class DeckSession extends EventEmitter {
   }
 
   /**
-   * Deck frame rate from the input format, cached (the format does not change
-   * under a running session; a format change means re-sync, which resets the
-   * cache). Throws when the rate cannot be determined — positioning math
-   * without a known rate is guesswork, and guesswork mis-lands footage.
+   * Deck frame rate from the input format, cached. resync() re-reads the
+   * input format and updates the cache when the rate changes; every change
+   * of the resolved rate increments `fpsEpoch` so long-running consumers
+   * (tc-monitor) can detect a format change without polling. Throws when the
+   * rate cannot be determined — positioning math without a known rate is
+   * guesswork, and guesswork mis-lands footage.
    */
   async getFps() {
     if (this._fps) return this._fps;
     const name = await this.getInputVideoFormat();
     const fps = fpsFromFormatName(name);
     if (!fps) throw new Error(`cannot determine frame rate from input format "${name}"`);
+    this._setFps(fps);
+    return this._fps;
+  }
+
+  /** Cache a resolved frame rate; increment fpsEpoch when the value changes. */
+  _setFps(fps) {
+    if (fps === this._fps) return;
     this._fps = fps;
-    return fps;
+    this.fpsEpoch += 1;
   }
 
   // ---- M3: positioning & playback primitives ----

@@ -300,3 +300,26 @@ test('an empty response block fails loudly instead of reading as zero fields', a
   await assert.rejects(session.transportInfo(), /empty response block/);
 });
 
+test('the fps cache follows the deck input format and fpsEpoch marks every change', async (t) => {
+  const fleet = await startFakeFleet({ decks: 1 });
+  t.after(() => fleet.stop());
+  const deck = fleet.decks[0];
+  const session = makeSession(deck);
+  t.after(() => session.close());
+
+  await session.connect();
+  // connect's resync already read the input format: the cache is populated
+  // and the epoch moved exactly once — no getFps() call has happened yet.
+  assert.equal(session.fpsEpoch, 1);
+
+  assert.equal(await session.getFps(), 60);
+  assert.equal(session.fpsEpoch, 1, 'a cache hit must not bump the epoch');
+
+  // The deck changes its input format; resync must invalidate the cache.
+  deck.videoFormat = '1920x1080p29.97';
+  await session.resync();
+  assert.equal(session.fpsEpoch, 2, 'a resolved-rate change bumps the epoch');
+  assert.equal(await session.getFps(), 29.97);
+  assert.equal(session.fpsEpoch, 2, 'a cache hit must not bump the epoch');
+});
+

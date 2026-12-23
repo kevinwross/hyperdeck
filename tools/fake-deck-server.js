@@ -55,6 +55,10 @@ class FakeDeck {
     // lowSpaceSec overrides the reported remaining record time (the R-48
     // record-start guard reads the same field the storage watch alerts on).
     this.faults = { slowMs: 0, refuseRecord: false, unconfirmedRecord: false, refuseStop: false, lowSpaceSec: null };
+    // Input video format name (REST /transports/0/inputVideoFormat and clip
+    // records). Per-deck so tests can change the rate and exercise the
+    // session's fps cache/epoch (recording follows the INPUT rate).
+    this.videoFormat = VIDEO_FORMAT;
     this._formatTokens = new Set(); // two-step format protocol (R-55)
     this._formatSeq = 0;
     this.clipName = null;
@@ -254,7 +258,7 @@ class FakeDeck {
       durationTimecode: formatFrames(frames, FPS),
       frameCount: frames,
       timelineIn: this._recordTimelineIn,
-      videoFormat: { name: VIDEO_FORMAT },
+      videoFormat: { name: this.videoFormat },
     });
     this.recording = false;
     this.clipName = null;
@@ -498,7 +502,7 @@ class FakeDeck {
       return sendJson(200, { display: this.timecode(), timeline: formatFrames(Math.round(this.position()), FPS) });
     }
     if (p === `${REST_BASE}/transports/0/inputVideoFormat`) {
-      return sendJson(200, { inputVideoFormat: { name: VIDEO_FORMAT } });
+      return sendJson(200, { inputVideoFormat: { name: this.videoFormat } });
     }
     if (p === `${REST_BASE}/transports/0/record` && req.method === 'GET') {
       return sendJson(200, { recording: this.recording, clipName: this.clipName });
