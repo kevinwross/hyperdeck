@@ -1495,14 +1495,18 @@ export class FleetOrchestrator extends EventEmitter {
     const stopT0 = Date.now();
     const sessions = [...this.sessions.values()]; // everyone — no solo filter (R-31)
     const results = new Map();
-    for (const session of sessions) {
+    // Concurrent fan-out (finding 15): one slow or hung deck must not delay
+    // the stop of healthy ones. _stopDeckOnce stays the unit — per-deck
+    // timeout, retry, escalation, and result shape are unchanged.
+    const settled = await Promise.all(sessions.map(async (session) => {
       const uid = this._uid(session);
       try {
-        results.set(uid, await this._stopDeckOnce(session, perDeckTimeoutMs));
+        return await this._stopDeckOnce(session, perDeckTimeoutMs);
       } catch (e) {
-        results.set(uid, { uniqueId: uid, stopped: false, error: e.message ?? String(e) });
+        return { uniqueId: uid, stopped: false, error: e.message ?? String(e) };
       }
-    }
+    }));
+    for (const r of settled) results.set(r.uniqueId, r);
     // R-42: bounded retries before the alarm — a transient refusal (deck busy
     // finalizing, findings §15) gets a second chance; a persistent one must
     // escalate loudly rather than sit in a toast nobody saw.
@@ -1511,15 +1515,17 @@ export class FleetOrchestrator extends EventEmitter {
       const failed = [...results.values()].filter((r) => r.stopped !== true);
       if (failed.length === 0) break;
       attempts += 1;
-      for (const r of failed) {
+      // Lagging decks retry concurrently too (finding 15).
+      const retried = await Promise.all(failed.map(async (r) => {
         const session = sessions.find((s) => this._uid(s) === r.uniqueId);
-        if (!session) continue;
+        if (!session) return r;
         try {
-          results.set(r.uniqueId, await this._stopDeckOnce(session, perDeckTimeoutMs));
+          return await this._stopDeckOnce(session, perDeckTimeoutMs);
         } catch (e) {
-          results.set(r.uniqueId, { ...results.get(r.uniqueId), stopped: false, error: e.message ?? String(e) });
+          return { ...r, stopped: false, error: e.message ?? String(e) };
         }
-      }
+      }));
+      for (const r of retried) results.set(r.uniqueId, r);
     }
     const list = [...results.values()];
     const stillRecording = list.filter((r) => r.stopped !== true).map((r) => r.uniqueId);
@@ -1550,7 +1556,11 @@ export class FleetOrchestrator extends EventEmitter {
       await this.takeManager.finalize(active.takeName, { commandedDurationSec: active.commandedDurationSec, verifyDelayMs });
     }
     this.loaded = null;
-    this._setFleetMode('IDLE');
+    // Honest mode (finding 16): a failed stop means a deck may still be
+    // rolling — do not claim IDLE. The STILL RECORDING alarm state
+    // (_stopFailures → snapshot.stopFailure) carries the truth until a clean
+    // stop clears it; a clean stop is the only path back to IDLE.
+    if (stillRecording.length === 0) this._setFleetMode('IDLE');
     this.emit('fleet-event', { type: 'stop-all', results: list, stillRecording });
     return { results: list, stillRecording };
   }

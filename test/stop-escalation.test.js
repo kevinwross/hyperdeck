@@ -44,3 +44,25 @@ test('stop failure retries, escalates to a persisted alarm, and clears on a clea
   assert.deepEqual(stop2.stillRecording, []);
   assert.equal(a.orchestrator.snapshot().stopFailure, null, 'a clean stop clears the alarm state');
 });
+
+test('a failed stop keeps the fleet mode honest — no IDLE claim while a deck rolls (finding 16)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-r42-mode-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const a = await startDaemon({ mode: 'simulate', apiPort: 0, decks: 2, dataDir: dir });
+  t.after(() => a.stop());
+  for (const d of a.fakeFleet.decks) d.setFaults({ refuseStop: true });
+
+  const rec = await a.orchestrator.recordAll({ event: 'ev', round: 'r', match: 1, commandedDurationSec: 0.5 });
+  assert.equal(rec.ok, true);
+  assert.equal(a.orchestrator.fleetMode, 'RECORDING');
+
+  const stop = await a.orchestrator.stopAll({ verifyDelayMs: 50 });
+  assert.ok(stop.stillRecording.length > 0, 'the refusing decks stay flagged');
+  assert.equal(a.orchestrator.fleetMode, 'RECORDING', 'a still-rolling fleet is not IDLE');
+
+  // A clean stop is the only path back to IDLE.
+  for (const d of a.fakeFleet.decks) d.setFaults({ refuseStop: false });
+  const stop2 = await a.orchestrator.stopAll({ verifyDelayMs: 50 });
+  assert.deepEqual(stop2.stillRecording, []);
+  assert.equal(a.orchestrator.fleetMode, 'IDLE', 'a clean stop returns the fleet to IDLE');
+});
