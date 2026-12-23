@@ -67,6 +67,34 @@ test('bounds exposes the table edges for explicit clamping', () => {
   assert.equal(map.clamp(300, 0, 660), 300);
 });
 
+test('bounds spans every clip when timeline order departs from TC order', () => {
+  // TC order A(10 s) → B(20 s) → C(30 s), but the timeline positions are
+  // shuffled: B sits first, C in the middle, A last. Timeline order is not
+  // TC order (findings §14), so the first/last TC-sorted rows are not the
+  // timeline extremes.
+  const map = new TcTimelineMap({
+    clips: [
+      { inTimecode: '00:00:10:00', timelineIn: 5000, frameCount: 100 },
+      { inTimecode: '00:00:20:00', timelineIn: 0, frameCount: 200 },
+      { inTimecode: '00:00:30:00', timelineIn: 3000, frameCount: 100 },
+    ],
+    fps: 60,
+  });
+  const b = map.bounds();
+  // Timeline extremes over every clip: B's in (0) … A's out (5100). The
+  // first/last TC-sorted rows would invert this (5000 … 3100).
+  assert.equal(b.minTl, 0);
+  assert.equal(b.maxTl, 5100);
+  // TC bounds stay first/last in TC order: A's in-point … C's last frame.
+  assert.equal(b.minTc, '00:00:10:00');
+  assert.equal(b.maxTc, '00:00:31:39');
+  // toTc maps inside clips and clamps outside through the bounds.
+  assert.equal(map.toTc(100), '00:00:21:40'); // inside B: 1200 + 100
+  assert.equal(map.toTc(5050), '00:00:10:50'); // inside A: 600 + 50
+  assert.equal(map.toTc(-1), '00:00:10:00'); // below minTl → minTc
+  assert.equal(map.toTc(99999), '00:00:31:39'); // above maxTl → maxTc
+});
+
 test('unusable clip tables fail loudly; partial tables skip bad clips', () => {
   assert.throws(() => new TcTimelineMap({ clips: [], fps: 60 }), /no usable clips/);
   assert.throws(() => new TcTimelineMap({ clips: CLIPS, fps: 0 }), /fps/);

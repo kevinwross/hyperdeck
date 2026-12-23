@@ -52,11 +52,20 @@ export class TcTimelineMap {
     }
   }
 
-  /** Timeline bounds (for D-22 clamping of commanded targets). */
+  /** Timeline bounds (for D-22 clamping of commanded targets). TC bounds are
+   *  the first/last TC-sorted entries; timeline bounds are the min/max over
+   *  every entry — a clip's timeline position does not follow its TC
+   *  position, so the first/last rows can invert the timeline range. */
   bounds() {
+    let minTl = Infinity;
+    let maxTl = -Infinity;
+    for (const e of this.entries) {
+      if (e.tlIn < minTl) minTl = e.tlIn;
+      if (e.tlOut > maxTl) maxTl = e.tlOut;
+    }
     return {
-      minTl: this.entries[0].tlIn,
-      maxTl: this.entries[this.entries.length - 1].tlOut,
+      minTl,
+      maxTl,
       minTc: formatFrames(this.entries[0].inFrames, this.fps),
       maxTc: formatFrames(this.entries[this.entries.length - 1].outFrames - 1, this.fps),
     };
