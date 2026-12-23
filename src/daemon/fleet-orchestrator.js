@@ -172,6 +172,12 @@ export class FleetOrchestrator extends EventEmitter {
     // (% of normal; 100 = 1x), and the playback watcher.
     this.solo = new Map(); // uniqueId → bool (default false, R-35/R-39)
     this.autoFleet = new Map(); // uniqueId → bool (default ON, R-29: an explicit false opts out)
+    // Fleet-level serialization lock (finding 18): the RECORDING mode check in
+    // recordAll cannot see a concurrent call — RECORDING is set only after roll
+    // confirmation — so two rolls both enter the gate and the loser dies on the
+    // internal take-exists error. One mutating roll at a time; stopAll stays
+    // exempt because an R-42 escalation must never wait behind a roll.
+    this._recordInFlight = false;
     this.fleetSpeedPct = 100;
     this._watcher = null;
     this._watchedDecks = new Set();
@@ -1214,6 +1220,19 @@ export class FleetOrchestrator extends EventEmitter {
    *   card / FMS context); an explicit value overrides the default.
    */
   async recordAll(opts) {
+    if (this._recordInFlight) {
+      throw new Error('fleet operation in progress — a record roll is already underway; wait for it to settle');
+    }
+    this._recordInFlight = true;
+    try {
+      return await this._recordAllLocked(opts);
+    } finally {
+      this._recordInFlight = false;
+    }
+  }
+
+  /** The roll body; recordAll holds the fleet-level serialization lock around it. */
+  async _recordAllLocked(opts) {
     const {
       event = this.matchState.event,
       round = this.matchState.round,
