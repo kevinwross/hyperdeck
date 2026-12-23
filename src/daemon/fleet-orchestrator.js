@@ -49,6 +49,12 @@ const STOP_RETRY_ATTEMPTS = 2;
  *  findings §9). The 600 s remaining-time alert (storage watch) warns
  *  earlier; this is the block. */
 const RECORD_START_MIN_REMAINING_SEC = 120;
+/** R-55 maintenance format: the Ethernet protocol's filesystem literals
+ *  (bmd-hyperdeck.md, Formatting: `prepare: {exFAT/HFS+}`). Case-exact —
+ *  the deck rejects anything else on this wire. (The REST API's
+ *  `ExFAT`/`HFS` spelling is a different surface; this path speaks
+ *  Ethernet.) */
+const FORMAT_FILESYSTEMS = Object.freeze(['exFAT', 'HFS+']);
 /** Fleet configuration profile — the R-46 audit baseline (bench-verified
  *  2026-12-09 on fw 9.0.2). The audit compares against this and nothing
  *  else; writes stay on the R-46 never-do side of the line. */
@@ -1431,12 +1437,45 @@ export class FleetOrchestrator extends EventEmitter {
     if (this.fleetMode !== 'IDLE') {
       throw new Error(`maintenanceFormat refuses outside IDLE (fleet is ${this.fleetMode}) — never during a take`);
     }
+    // fleetMode is a fleet-level rollup: a solo deck recording through
+    // deckControl never moves it off IDLE, and a failed stop leaves the
+    // alarm state honest while the mode may still read IDLE. Any deck that
+    // is rolling — or whose last stop failed — blocks the format: clip
+    // clearing is inherent to format and destructive data is never automated.
+    const rolling = [...this.sessions.values()].filter((s) => {
+      const uid = this._uid(s);
+      return s.state.recording === true || this._stopFailures.has(uid);
+    });
+    if (rolling.length > 0) {
+      const names = rolling.map((s) => this._deckName(this._uid(s))).join(', ');
+      throw new Error(`maintenanceFormat refuses while a deck is recording or has an unresolved stop failure: ${names}`);
+    }
+    // The Ethernet protocol whitelist (bmd-hyperdeck.md, Formatting):
+    // `prepare: {exFAT/HFS+}` — case-exact literals; the deck rejects the
+    // REST API's `ExFAT`/`HFS` spelling on this wire. Validate before the
+    // two-step token exchange: a bad value fails here, not deck-by-deck.
+    if (!FORMAT_FILESYSTEMS.includes(filesystem)) {
+      throw new Error(`maintenanceFormat: filesystem must be one of ${FORMAT_FILESYSTEMS.join(' | ')} (case-exact Ethernet literals), got ${JSON.stringify(filesystem)}`);
+    }
+    // The volume rides the command as `name: {volume}` — the deck would take
+    // a control char or a ':' (which terminates the parameter value) at the
+    // worst possible moment. Same fail-early rule.
+    if (typeof volume !== 'string' || volume.length === 0 || volume.length > 64 || /[\u0000-\u001f\u007f-\u009f:]/.test(volume)) {
+      throw new Error('maintenanceFormat: volume must be a non-empty name of 1–64 characters, no control characters, no ":" (Ethernet `name:` value)');
+    }
     const results = [];
     for (const session of this.sessions.values()) {
       const uid = this._uid(session);
       const entry = { uniqueId: uid, name: session.state.name ?? null, prepared: false, confirmed: false, error: null };
       try {
-        const token = await session.formatPrepare(0, { filesystem, volume });
+        // The slot id is 1-based (`slot id: {n}`, no slot 0): slot id N is
+        // working-set index N-1 (empirical findings §17). Derive it from the
+        // deck's own active-disk read — never guess.
+        const activeIndex = session.state?.media?.activeIndex;
+        if (!Number.isInteger(activeIndex) || activeIndex < 0) {
+          throw new Error(`no active disk slot on ${this._deckName(uid)} — cannot derive the slot id (refresh storage first)`);
+        }
+        const token = await session.formatPrepare(activeIndex + 1, { filesystem, volume });
         if (!token) throw new Error('prepare returned no token');
         entry.prepared = true;
         await session.formatConfirm(token);
