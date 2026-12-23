@@ -25,9 +25,9 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 | Target | Architecture | Verified by | Notes (yours — preserved on update) |
 |---|---|---|---|
-| Windows | x64 | this dev machine (2026-12-08) | Dev machine is Windows x64; long paths >260 chars fail unless enabled. |
-| Linux | x64 | WSL Ubuntu 26.04, Node 26.15.1 — 164/164 at cae82b2 (2026-12-21) | Filename case is significant: ESM import specifiers must match on-disk case. |
-| Linux (Raspberry Pi) | ARM64 | Bitwhiz + Bitsplit (Pi 5, aarch64), Node 26.15.1 — 164/164 at 1b3ed0c (2026-12-21) | **Confirmed host candidate (Kevin 2026-12-08).** v1 keeps zero native deps (JSONL persistence) so ARM64 runs the same code; verified on both Pis, and both carry fleet access for live-daemon checks. |
+| Windows | x64 | this dev machine — 215/215 at 2862c6b (2026-12-22) | Dev machine is Windows x64; long paths >260 chars fail unless enabled. |
+| Linux | x64 | WSL Ubuntu 26.04, Node 26.15.1 — 215/215 at 2862c6b (2026-12-22) | Filename case is significant: ESM import specifiers must match on-disk case. |
+| Linux (Raspberry Pi) | ARM64 | Bitwhiz + Bitsplit (Pi 5, aarch64), Node 26.15.1 — 215/215 at 2862c6b (2026-12-22) | **Confirmed host candidate (Kevin 2026-12-08).** v1 keeps zero native deps (JSONL persistence) so ARM64 runs the same code; verified on both Pis, and both carry fleet access for live-daemon checks. |
 
 Target-specific notes:
 
