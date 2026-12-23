@@ -251,17 +251,27 @@ export class TcMonitor extends EventEmitter {
   }
 
   async _fpsOf(session) {
-    if (this._fpsCache.has(session)) return this._fpsCache.get(session);
+    // SDI rate changes are real (findings §11): deck-session increments
+    // `fpsEpoch` whenever the resolved input rate changes, so the cache is
+    // epoch-keyed — a stale rate mis-scales TC→seconds and misclassifies
+    // frozen vs advancing. Sessions without the field (defensive) read 0.
+    const epoch = Number.isFinite(session.fpsEpoch) ? session.fpsEpoch : 0;
+    const cached = this._fpsCache.get(session);
+    if (cached && cached.epoch === epoch) return cached.fps;
     let fps = null;
     try {
       fps = fpsFromFormatName(await session.getInputVideoFormat());
     } catch {
-      // Format unreadable: fall back to the default rate; the TC value itself
-      // is still classified by advanceness, and lockstep compares seconds.
-      fps = null;
+      // Format unreadable this tick: return null (the sample degrades to
+      // UNREADABLE) and cache NOTHING — the next tick retries instead of
+      // pinning a wrong rate forever (finding 7).
+      return null;
     }
-    if (!fps) fps = this.defaultFps;
-    this._fpsCache.set(session, fps);
+    // No input signal: the format read answers null (REST contract). The
+    // default rate keeps TC→seconds computable, but it is never cached —
+    // a rate that arrives later must not inherit this default.
+    if (!fps) return this.defaultFps;
+    this._fpsCache.set(session, { fps, epoch });
     return fps;
   }
 
