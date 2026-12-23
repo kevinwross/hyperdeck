@@ -156,12 +156,16 @@ export class FleetOrchestrator extends EventEmitter {
       ? settings.autoStopDurationSec
       : null;
     this.autoStop = { on: autoSec !== null, budgetSec: autoSec };
+    // The persisted budget last applied (finding 11): applySettings re-derives
+    // auto-stop only when this moves, so a same-value PUT preserves the
+    // runtime toggle/extension.
+    this._autoStopConfiguredSec = autoSec;
     this._autoStopTimer = null;
     this._autoStopFired = false;
     // M3/M5 state: solo (R-28) + auto-fleet (R-29) flags, fleet speed
     // (% of normal; 100 = 1x), and the playback watcher.
     this.solo = new Map(); // uniqueId → bool (default false, R-35/R-39)
-    this.autoFleet = new Map(); // uniqueId → bool (default false, R-29)
+    this.autoFleet = new Map(); // uniqueId → bool (default ON, R-29: an explicit false opts out)
     this.fleetSpeedPct = 100;
     this._watcher = null;
     this._watchedDecks = new Set();
@@ -327,6 +331,8 @@ export class FleetOrchestrator extends EventEmitter {
 
   /** Consume a saved settings profile (api-server PUT /api/settings): the
    *  orchestrator re-derives every settings-owned value from the new profile.
+   *  Exception: auto-stop keeps its runtime toggle/extension while the
+   *  persisted budget is unchanged (a same-value PUT is not a new decision).
    *  The roster is NOT re-read here — roster changes need a restart/roster
    *  flow (settings writer's domain). */
   applySettings(next) {
@@ -335,13 +341,35 @@ export class FleetOrchestrator extends EventEmitter {
     }
     if (Number.isFinite(next.preRollSec) && next.preRollSec >= 0) this.preRollSec = next.preRollSec;
     if (Array.isArray(next.tagLabels)) this.tagLabels = next.tagLabels.slice(0, PRESET_COUNT);
-    const autoSec = Number.isFinite(next.autoStopDurationSec) && next.autoStopDurationSec > 0
-      ? next.autoStopDurationSec
-      : null;
-    this.autoStop = { on: autoSec !== null, budgetSec: autoSec };
+    // The persisted budget re-derives auto-stop only when it CHANGES: a PUT
+    // carrying the same duration must not clobber the runtime toggle
+    // (setAutoStop(false)) or an operator extension (extendAutoStop) — the
+    // runtime state owns on/budget until the configured budget itself moves.
+    if (next.autoStopDurationSec !== undefined) {
+      const autoSec = Number.isFinite(next.autoStopDurationSec) && next.autoStopDurationSec > 0
+        ? next.autoStopDurationSec
+        : null;
+      if (autoSec !== this._autoStopConfiguredSec) {
+        this.autoStop = { on: autoSec !== null, budgetSec: autoSec };
+        this._autoStopConfiguredSec = autoSec;
+      }
+    }
+    // An explicit null/empty eventName clears the event (a PUT can unset a
+    // field); an absent key leaves it — setMatchContext keeps its
+    // partial-update semantics for the runtime paths.
     if (typeof next.eventName === 'string' && next.eventName) this.matchState.event = next.eventName;
+    else if (next.eventName === null || next.eventName === '') this.matchState.event = null;
     if (typeof next.roundPrefix === 'string' && next.roundPrefix) this.matchState.round = next.roundPrefix;
     if (Number.isFinite(next.matchNumber) && next.matchNumber >= 1) this.setMatchContext({ match: next.matchNumber });
+    // The live FMS adapter follows settings (finding 6): postRollSec and the
+    // event name are hot-reloadable. index.js derives both the same way at
+    // boot; the adapter owns the normalization.
+    if (this.fmsAdapter?.update) {
+      this.fmsAdapter.update({
+        postRollSec: next.fms?.postRollSec ?? 0,
+        event: next.eventName || next.eventId || 'fms',
+      });
+    }
     this.emit('fleet-event', { type: 'auto-stop-state', autoStop: this.autoStopSnapshot() });
     return { match: { ...this.matchState }, autoStop: this.autoStopSnapshot() };
   }

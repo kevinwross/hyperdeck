@@ -44,6 +44,24 @@ export class FmsAdapter extends EventEmitter {
     this._postRoll = null;   // {timer, matchId} while a post-roll stop pends
   }
 
+  /**
+   * Live settings update (finding 6): PUT /api/settings changes
+   * fms.postRollSec / eventName after boot — the adapter follows instead of
+   * keeping the startup values. Same normalization as the constructor:
+   * postRollSec is a finite positive number or 0; event falls back to 'fms'
+   * when empty. An in-flight take keeps its own values; the new ones apply
+   * to the next match-start. Undefined keys are left untouched.
+   */
+  update({ postRollSec, event } = {}) {
+    if (postRollSec !== undefined) {
+      this.postRollSec = Number.isFinite(postRollSec) && postRollSec > 0 ? postRollSec : 0;
+    }
+    if (event !== undefined) {
+      this.event = typeof event === 'string' && event ? event : 'fms';
+    }
+    return { event: this.event, postRollSec: this.postRollSec };
+  }
+
   snapshot() {
     return {
       armed: this.armed,
