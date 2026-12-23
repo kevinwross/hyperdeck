@@ -80,7 +80,7 @@ IDs are preserved from the interview for traceability. Grouped by subsystem.
 | R-08 | Fleet recordings share the same **take name** (`{event}_{round}_{match}_{take}`); the **on-deck filename appends `_{deckid}`** (last 4 hex digits of the deck's MAC / `unique id`) so all decks' footage can live in one directory without collisions, and is **stripped on readback** to recover the take name (D-9). Near-identical sizes/durations is a **healthy-state** observation only — in degraded states durations diverge (findings §12), so normalization must clamp per deck and the post-take check uses tolerances, not size. A **normalization function** will map one timecode to valid positions across the fleet (details deferred — §6.1). Main-panel playback is **fleet-wide**. |
 | R-26 | **Current-video state:** clicking a tag makes its video the *current* video; the current video's tags take priority in the tag list; if nothing is selected, the **last recorded video is current by default**. Clicking a fleet tag **interrupts playback** — the whole fleet jumps to the tag location and stops (ready to jog + play). |
 | R-27 (derived) | The current-take state drives: shuttle scrubber range, default tag-list scope, play/seek targets, and bottom-UI deck representations. |
-| R-09 | Each deck's bottom-UI representation can be **opened** to show a **per-deck clip list** with the same playback controls scoped to that deck. Independent operation is a special case, not normal operation. **In v1 (D-19); design requirements to be discussed as a todo.** |
+| R-09 | Each deck's bottom-UI representation can be **opened** to show a **per-deck clip list** with the same playback controls scoped to that deck. Independent operation is a special case, not normal operation. **UI deferred past v1 (Kevin 2026-12-22, D-19); interim surface `GET /api/decks/:id/clips`; the deck-card Search control renders disabled with its reason.** |
 | — (derived, from R-08 + solo) | Normalization must tolerate **per-deck clip-set differences** — a deck that recorded while solo has clips the fleet doesn't. |
 
 ### 3.5 Shuttle & jog
@@ -279,15 +279,16 @@ Ergonomics practice runs (drag/wheel, pre-roll value) are operator-feedback item
 | D-12 | Status model / `decks-ready` (R-45) | **Precedence list + precise predicate.** |
 | D-13 | Per-deck transport semantics | **Live only when solo**; status-only otherwise; Rec impossible on a fleet deck. (Prototype must be updated to match.) |
 | D-14 | Settings IA | **One authoritative editor per parameter**; no duplication across MENU / settings tab / tag page. |
-| D-15 | Auth & credentials (R-49) | **LAN trust + optional PIN**; FMS key in restricted file, never logged. |
+| D-15 | Auth & credentials (R-49) | **LAN trust + optional PIN** (the optional-PIN half is deferred past v1 — D-24); FMS key in restricted file, never logged. |
 | D-16 | Deployment host | **Dedicated host + fallback** — may be Windows x64, Linux x64, or Raspberry Pi ARM64 (Kevin 2026-12-08); auto-start per-OS (service / systemd); static IP reservation; UPS; documented manual fallback. |
 | D-17 | Non-chainable decks | **Parked — verify when hardware available** (Kevin 2026-12-08; a non-TC deck is being acquired; deal with it then). Working assumption: such decks generate TC from their internal NTP clock (≈ local time), tracking the chain within tolerance (small offsets OK for replay); a **TC-proximity gate** excludes a far-off deck; the per-clip offset map is an optional refinement. Supersedes the clip-relative (00:00:00:00) inference in findings §11. |
 | D-18 | Supported fleet envelope (R-52) | **4–12 × HD-Mini class**, fw 9.x, 1080p60; heterogeneous admitted w/ warning. |
-| D-19 | R-09 per-deck clip list | **Include in v1** (deviation); design requirements to be discussed as a todo. |
+| D-19 | R-09 per-deck clip list | **Include in v1** (deviation); design requirements to be discussed as a todo. **Superseded 2026-12-22 (Kevin): UI deferred past v1; interim surface `GET /api/decks/:id/clips`; the deck-card Search control renders disabled with its reason.** |
 | D-20 | Multi-client concurrency | **Daemon single-writer**; clients read+submit; "settings changed" banner. |
 | D-21 | Tag-click seek timing | **Seek-now, gated:** click seeks to `tag − preRoll` **only when the fleet is not recording or playing**. |
 | D-22 | Pre-roll boundary | **Clamp to clip bounds**; never fall through. |
 | D-23 | Solo vs auto-fleet | **Keep auto-fleet on** (deviation): solo does not clear auto-fleet; the deck rejoins at the next synchronizing action (the "different angle" producer must re-solo if needed). |
+| D-24 | R-49 access control — optional PIN / shared secret | **Deferred past v1 (Kevin 2026-12-22):** the optional shared-secret/PIN and the Origin/CSRF check. v1 trusts the LAN (D-15). In place: loopback-default bind (`--host` opts into exposure) and typed confirmation on the destructive route (`POST /api/fleet/format`, `confirm: "FORMAT"`). Residual risk accepted for v1: any LAN client can call mutating routes when `--host` is non-loopback. Tracked from code-review-2026-12-22.md finding 3. |
 
 ### 6.3 Confirmed during prototyping — with provenance
 
