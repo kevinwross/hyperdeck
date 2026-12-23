@@ -355,6 +355,8 @@ export class DeckSession extends EventEmitter {
    * @param {string} cmd
    * @param {{quietMs?: number, timeoutMs?: number}} [opts]
    * @returns {Promise<string>} raw response text
+   * @throws {Error} when the command expires — silence is a failure, never
+   *   a response (an empty reply parses to zero fields and reads as success).
    */
   /**
    * Ring-recorded wrapper (task-16): every Ethernet command lands in the
@@ -383,12 +385,16 @@ export class DeckSession extends EventEmitter {
       const mark = this._buf.length;
       socket.write(`${cmd}\n`);
       const start = Date.now();
+      let answered = false;
       while (Date.now() - start < timeoutMs) {
         await sleep(20);
-        if (this._buf.length > mark && Date.now() - this._lastByteMs >= quietMs) break;
+        if (this._buf.length > mark && Date.now() - this._lastByteMs >= quietMs) { answered = true; break; }
       }
       const out = this._buf.subarray(mark).toString('utf8');
       this._buf = Buffer.alloc(0);
+      if (!answered) {
+        throw new Error(`ethernet timeout: no reply to "${cmd}" within ${timeoutMs}ms (deck ${this.name} ${this.host}:${this.ethPort})`);
+      }
       return out;
     };
     // Chain even on failure so one bad command never wedges the socket.
@@ -636,6 +642,9 @@ export class DeckSession extends EventEmitter {
    * rejection once cost a silent playTake failure in testing).
    */
   _checkedFields(text) {
+    // An empty reply is a failure, not data: it parses to zero fields and
+    // would silently read as success.
+    if (!text || !text.trim()) throw new Error('deck returned an empty response block');
     const fields = parseFields(text);
     if (fields.error) throw new Error(`deck rejected command: ${fields.error}`);
     return fields;

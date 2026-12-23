@@ -3,6 +3,7 @@
 // a simulated socket drop.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { startFakeFleet } from '../tools/fake-deck-server.js';
 import { DeckSession, parseSlotInfo } from '../src/daemon/deck-session.js';
 
@@ -25,6 +26,28 @@ function makeSession(deck) {
     host: '127.0.0.1',
     ethPort: deck.ethPort,
     restPort: deck.restPort,
+  });
+}
+
+// Minimal Ethernet peer: sends the connection preamble, answers the
+// watchdog handshake, then either stays silent (a deck that stopped
+// answering) or replies with an empty response block — the two shapes that
+// must never resolve as success.
+function startSilentEthServer(mode) {
+  const server = net.createServer((sock) => {
+    sock.write('500 connection info:\r\nprotocol version: 1.19\r\n\r\n');
+    sock.on('data', (d) => {
+      const cmd = d.toString('utf8');
+      if (cmd.includes('watchdog')) {
+        sock.write('200 watchdog:\r\nstatus: ok\r\n\r\n');
+      } else if (mode === 'empty') {
+        sock.write('\n');
+      }
+      // mode 'silent': no reply at all.
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
   });
 }
 
@@ -244,5 +267,36 @@ test('formatPrepare refuses slot ids outside the 1-based Ethernet slot range', a
     deck.receivedCommands.some((c) => c.startsWith('format: slot id: 1 prepare:')),
     'the wire command carries the 1-based slot id',
   );
+});
+
+test('a command that never gets a reply fails instead of resolving as success', async (t) => {
+  const { server, port } = await startSilentEthServer('silent');
+  t.after(() => server.close());
+  const session = new DeckSession({
+    uniqueId: 'silent-deck', name: 'silent-deck', host: '127.0.0.1', ethPort: port, restPort: 1,
+  });
+  t.after(() => session.close());
+
+  await session._connectEth(); // preamble + watchdog handshake only
+  await assert.rejects(
+    session.send('transport info', { timeoutMs: 150, quietMs: 50 }),
+    (err) => {
+      assert.match(err.message, /ethernet timeout: no reply to "transport info" within 150ms/);
+      assert.match(err.message, /silent-deck 127\.0\.0\.1:/, 'the error names the deck');
+      return true;
+    },
+  );
+});
+
+test('an empty response block fails loudly instead of reading as zero fields', async (t) => {
+  const { server, port } = await startSilentEthServer('empty');
+  t.after(() => server.close());
+  const session = new DeckSession({
+    uniqueId: 'empty-deck', name: 'empty-deck', host: '127.0.0.1', ethPort: port, restPort: 1,
+  });
+  t.after(() => session.close());
+
+  await session._connectEth();
+  await assert.rejects(session.transportInfo(), /empty response block/);
 });
 
