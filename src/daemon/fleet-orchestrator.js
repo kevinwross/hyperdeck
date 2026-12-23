@@ -1228,6 +1228,9 @@ export class FleetOrchestrator extends EventEmitter {
     } = opts || {};
     if (!event) throw new Error('recordAll requires an event name — set settings.eventName/eventId (Fleet Control card or SET modal)');
     if (this.fleetMode === 'RECORDING') throw new Error('fleet is already RECORDING');
+    // Finding 8: REC over a live playback is refused by the daemon, not just
+    // hidden by the UI — recording mid-PLAYING would stomp the take's clips.
+    if (this.fleetMode === 'PLAYING') throw new Error(`cannot record while ${this.fleetMode} — stop playback first`);
     if (!this.takeManager) {
       throw new Error('recordAll requires an eventStore+eventId (persistence is not optional, R-43)');
     }
@@ -1670,6 +1673,12 @@ export class FleetOrchestrator extends EventEmitter {
    */
   async seekFleet({ tc, bounds = null, perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
     if (!tc) throw new Error('seekFleet requires a target timecode');
+    // Finding 8: seeking a busy fleet is refused by name — the UI never
+    // offers it, and a goto over a rolling deck moves its chain TC mid-take
+    // (D-21 covers tag-load; this is the command plane).
+    if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
+      throw new Error(`cannot seek while ${this.fleetMode} — fleet is busy`);
+    }
     await this._rejoinAutoFleet('seek'); // R-29: seek-at-TC synchronizes
     const participants = this._participants();
     if (participants.length === 0) throw new Error('no participating decks (all solo?)');
@@ -1717,7 +1726,13 @@ export class FleetOrchestrator extends EventEmitter {
     const take = this.takeManager?.takes.get(name);
     if (!take) throw new Error(`unknown take: ${name}`);
     if (!take.startTc) throw new Error(`take ${name} has no start TC yet (post-take verify pending)`);
-    if (this.fleetMode === 'RECORDING') throw new Error('cannot play while RECORDING');
+    // Finding 8: PLAY over any busy mode is refused by the daemon — a re-play
+    // mid-PLAYING would re-bound playranges under a live take. (The review
+    // spec says "PLAY only from READY"; the suite plays from IDLE with an
+    // explicit takeName, so IDLE stays legal and busy modes refuse.)
+    if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
+      throw new Error(`cannot play while ${this.fleetMode}`);
+    }
     const speed = speedPct ?? this.fleetSpeedPct;
     await this._rejoinAutoFleet('play'); // R-29: play-at-TC synchronizes
     const participants = this._participants();
