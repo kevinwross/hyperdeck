@@ -18,7 +18,7 @@ import { DeckSession } from './deck-session.js';
 import { TcMonitor, HEALTH } from './tc-monitor.js';
 import { TakeManager, TAKE_STATUS } from './take-manager.js';
 import { TagManager, TAG_SOURCES, PRESET_COUNT } from './tag-manager.js';
-import { deckClipName, mac4FromUniqueId } from '../shared/naming.js';
+import { deckClipName, mac4FromUniqueId, sanitizeComponent } from '../shared/naming.js';
 import { TcTimelineMap, clipUsable } from '../shared/position-map.js';
 import { tcToFrames, formatFrames, lockstepSpreadSec } from '../shared/tc.js';
 import { NOOP_LOGGER } from './log.js';
@@ -878,7 +878,17 @@ export class FleetOrchestrator extends EventEmitter {
         if (typeof opts.clipName !== 'string' || !opts.clipName) {
           throw new Error('record requires clipName (string) — solo recordings are named by the caller');
         }
-        return { uniqueId: uid, action, result: await session.record(opts.clipName) };
+        // Review finding 10: the solo path sanitizes the clip name exactly
+        // like every fleet take name does (naming.js UNSAFE collapse) —
+        // the route is unauthenticated in v1 (D-24), so filesystem-hostile
+        // names must never reach the deck's file naming from a LAN client.
+        // A name that sanitizes to empty is refused, not rolled under a
+        // fallback name.
+        const clipName = sanitizeComponent(opts.clipName);
+        if (!clipName) {
+          throw new Error(`clipName ${JSON.stringify(opts.clipName)} collapses to empty after sanitization — refusing to record`);
+        }
+        return { uniqueId: uid, action, clipName, result: await session.record(clipName) };
       }
       case 'stop': {
         const r = await session.stop();
