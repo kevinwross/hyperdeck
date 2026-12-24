@@ -79,7 +79,7 @@ test('event-store: append→readAll round-trip survives reopen; order and payloa
   assert.equal(seqs.size, after.length, 'seq must be unique per record');
 });
 
-test('event-store: invalid ids and corrupt lines fail loudly', async (t) => {
+test('event-store: invalid ids refuse; corrupt lines quarantine instead of bricking reads', async (t) => {
   const dir = await tmpDir();
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const store = new EventStore({ dir });
@@ -90,7 +90,15 @@ test('event-store: invalid ids and corrupt lines fail loudly', async (t) => {
   await store.append('evt', 'take-created', { a: 1 });
   const file = path.join(dir, 'evt.jsonl');
   await fs.appendFile(file, '{"seq": 2, "broken\n', 'utf8');
-  await assert.rejects(store.readAll('evt'), /corrupt record/);
+  // Finding 9: a corrupt line no longer bricks the read path — readAll
+  // quarantines it to the sidecar and replays the intact records.
+  const recs = await store.readAll('evt');
+  assert.equal(recs.length, 1, 'the intact record survives');
+  assert.equal(recs[0].seq, 1);
+  const sidecarText = await fs.readFile(`${file}.corrupt`, 'utf8');
+  assert.ok(sidecarText.includes('{"seq": 2, "broken'), 'the raw corrupt line is preserved');
+  const after = await fs.readFile(file, 'utf8');
+  assert.ok(!after.includes('broken'), 'the corrupt line left the event file');
 
   assert.deepEqual(await store.readAll('missing-event'), []);
   assert.deepEqual(await new EventStore({ dir: path.join(dir, 'nope') }).listEvents(), []);
@@ -128,10 +136,11 @@ test('integrity scan reports corrupt lines with numbers and excerpts, mutates no
   await fs.appendFile(file, '{ not json\n', 'utf8');
   await fs.appendFile(file, '[1,2,3]\n', 'utf8');
   await fs.appendFile(file, JSON.stringify({ ts: 'x', type: 'c' }) + '\n', 'utf8');
-  await store.append('scan-ev', 'd', { i: 4 }); // append after tampering still works (seq = lines+1)
 
+  // Diagnosis BEFORE any read repairs it: integrity never quarantines, so the
+  // whole picture is visible while the bad lines are still in the file.
   report = await store.integrity('scan-ev');
-  assert.equal(report.records, 3, 'the intact records still count');
+  assert.equal(report.records, 2, 'the intact records still count');
   assert.equal(report.corrupt.length, 3);
   assert.equal(report.corrupt[0].line, 3);
   assert.match(report.corrupt[0].problem, /unparseable/);
@@ -139,11 +148,21 @@ test('integrity scan reports corrupt lines with numbers and excerpts, mutates no
   assert.equal(report.corrupt[2].problem, 'missing seq/type');
   assert.ok(report.corrupt.every((c) => typeof c.excerpt === 'string'));
 
+  // Finding 9: an append after tampering still works — it quarantines the bad
+  // lines first and takes the next seq past the highest intact one.
+  const d = await store.append('scan-ev', 'd', { i: 4 });
+  assert.equal(d.seq, 3, 'seq continues past the intact records, not the line count');
+
+  report = await store.integrity('scan-ev');
+  assert.equal(report.records, 3, 'the repaired file counts the intact records');
+  assert.deepEqual(report.corrupt, []);
+  assert.equal(report.quarantine.lines, 3, 'the sidecar reports every quarantined line');
+
+  // The read path replays the repaired file.
+  assert.equal((await store.readAll('scan-ev')).length, 3);
+
   // Missing event: clean zero-record scan, not an error.
   const missing = await store.integrity('never-written');
   assert.equal(missing.records, 0);
   assert.deepEqual(missing.corrupt, []);
-
-  // The read path still fails loudly on the first corrupt line (unchanged).
-  await assert.rejects(store.readAll('scan-ev'), /corrupt record/);
 });

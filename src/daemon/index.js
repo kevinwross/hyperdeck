@@ -134,7 +134,7 @@ export async function startDaemon(opts = {}) {
   } else {
     eventDir = path.join(dataDir, 'events');
   }
-  const eventStore = new EventStore({ dir: eventDir });
+  const eventStore = new EventStore({ dir: eventDir, logger: log });
   // Fixture replay (task-19): the bundle's events re-enter the ephemeral
   // store in order (append re-stamps seq 1..N), so startup recovery sees the
   // field state exactly as dumped.
