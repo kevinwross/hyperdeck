@@ -45,14 +45,38 @@ test('a wrong profile surfaces per-deck diffs instead of a silent pass', async (
 test('declared TC input intent wins over the role default', async (t) => {
   const a = await boot(t);
   const uid = [...a.orchestrator.sessions.keys()][0];
+  // The expected TC input is observed through the audit report's own diff —
+  // the 'timecode input' check names expected vs actual, and the notes flag
+  // a missing declaration — never through the orchestrator's private method.
+  const tcInputView = async () => {
+    const report = await a.orchestrator.conformanceAudit();
+    const deck = report.decks.find((d) => d.uniqueId === uid);
+    assert.ok(deck, 'the audit reports every roster deck');
+    const check = deck.checks.find((c) => c.field === 'timecode input');
+    assert.ok(check, 'the audit names the expected TC input per deck');
+    return { check, deck };
+  };
+
   // Undeclared: role default (no master configured → chain-slave expectation).
-  assert.equal(a.orchestrator._expectedTcInput(uid).value, 'external');
+  let { check, deck } = await tcInputView();
+  assert.equal(check.expected, 'external', 'an undeclared non-master expects chain-external');
+  assert.equal(check.actual, 'external');
+  assert.equal(check.ok, true, 'the fake chain config matches the role default');
+  assert.ok(deck.notes.some((n) => /undeclared/.test(n)), 'the report flags the intent undeclared');
+
+  // Master role: the expected input flips to internal — visible in the diff.
   a.orchestrator.tcMasterDeckId = uid;
-  assert.equal(a.orchestrator._expectedTcInput(uid).value, 'internal', 'master defaults to internal');
-  a.orchestrator.roster[0].tcInput = 'external';
-  const declared = a.orchestrator._expectedTcInput(uid);
-  assert.equal(declared.value, 'external');
-  assert.equal(declared.declared, true, 'a declared intent is flagged as declared');
+  ({ check, deck } = await tcInputView());
+  assert.equal(check.expected, 'internal', 'master defaults to internal');
+  assert.equal(check.ok, false, 'the deck reports external: the mismatch is named, not passed');
+
+  // Declared intent wins over the role default, and the undeclared flag
+  // clears — the declaration is now observable in the report itself.
+  a.orchestrator.roster.find((e) => e.uniqueId === uid).tcInput = 'external';
+  ({ check, deck } = await tcInputView());
+  assert.equal(check.expected, 'external', 'the declared intent is the expected value');
+  assert.equal(check.ok, true);
+  assert.ok(!deck.notes.some((n) => /undeclared/.test(n)), 'a declared intent is no longer flagged');
 });
 
 test('GET /api/conformance serves the audit report', async (t) => {

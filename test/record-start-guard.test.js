@@ -29,20 +29,34 @@ test('record start aborts the gate on a low record target and proceeds once free
   t.after(() => a.stop());
   const sessions = [...a.orchestrator.sessions.values()];
 
+  // The guard reads the deck's own workingset telemetry; poll the same
+  // observable state field it reads (never the orchestrator's private
+  // accessor), and take the clean default from the fixture's own reported
+  // value instead of a hardcoded constant (finding 15: the assertion tracks
+  // the fake's workingset default at its source).
+  const remainingSec = (s) => {
+    const ws = s.state?.media?.workingset;
+    const entry = Array.isArray(ws) ? (ws.find((e) => e?.activeDisk) ?? ws[0] ?? null) : null;
+    return Number.isFinite(entry?.remainingRecordTime) ? entry.remainingRecordTime : null;
+  };
+  await waitFor(() => sessions.every((s) => remainingSec(s) !== null), { timeout: 12000 });
+  const cleanSecs = remainingSec(sessions[0]);
+
   for (const d of a.fakeFleet.decks) d.setFaults({ lowSpaceSec: 60 });
-  await waitFor(() => a.orchestrator._remainingRecordTimeSec(sessions[0]) === 60);
+  await waitFor(() => remainingSec(sessions[0]) === 60);
 
   const gate = await a.orchestrator.runPreTakeGate({ participants: sessions });
   assert.equal(gate.verdict, 'abort', 'a low record target aborts the gate');
   assert.match(gate.reason ?? '', /R-48/);
   assert.match(gate.reason ?? '', /60 s|below 120 s/);
+  assert.match(gate.reason ?? '', /1 min/, 'the guard names the remaining minutes');
 
   const rec = await a.orchestrator.recordAll({ event: 'ev', round: 'r', match: 1, commandedDurationSec: 0.5 });
   assert.equal(rec.ok, false, 'the low card refuses to roll');
   assert.equal(a.orchestrator.takeManager.takes.size, 0, 'no take exists after the refusal');
 
   for (const d of a.fakeFleet.decks) d.setFaults({ lowSpaceSec: null });
-  await waitFor(() => a.orchestrator._remainingRecordTimeSec(sessions[0]) === 18646);
+  await waitFor(() => remainingSec(sessions[0]) === cleanSecs);
 
   const gate2 = await a.orchestrator.runPreTakeGate({ participants: sessions });
   assert.equal(gate2.verdict, 'proceed', 'a freed record target rolls');
