@@ -163,6 +163,36 @@ export class TakeManager extends EventEmitter {
   }
 
   /**
+   * Abort a take that never rolled (review finding 2): a zero-roll take has
+   * no recording to finalize, and leaving it RECORDING lets it shadow the
+   * next real take — activeTake returns the first in-flight take, so live
+   * tags would attach to it, stopAll would finalize it, and auto-stop would
+   * measure elapsed from its start. ABORTED is terminal like verified/
+   * degraded: the decision persists as a take-aborted event (same event
+   * discipline as every other take transition), and the in-flight consumers
+   * (activeTake/stopAll/auto-stop/tag anchoring) skip it by status.
+   * @param {string} takeName
+   * @param {string} reason why the take aborted — required, persisted
+   */
+  async abortTake(takeName, reason) {
+    const take = this.takes.get(takeName);
+    if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status !== TAKE_STATUS.RECORDING) {
+      throw new Error(`cannot abort a ${take.status} take (${takeName}) — abort owns RECORDING takes`);
+    }
+    if (typeof reason !== 'string' || !reason.trim()) {
+      throw new Error('abortTake requires a reason (an aborted take persists its decision)');
+    }
+    take.status = TAKE_STATUS.ABORTED;
+    take.endedAt = new Date().toISOString();
+    await this.eventStore.append(this.eventId, 'take-aborted', {
+      takeName, reason: reason.trim(), endedAt: take.endedAt,
+    });
+    this.emit('take', { ...take });
+    return take;
+  }
+
+  /**
    * Stamp the disk each deck was recording to at roll time (field round 13):
    * the workingset coordinate read from /media/active right after the roll.
    * A deck that fails over to another slot when the active one fills loses
@@ -334,6 +364,9 @@ export class TakeManager extends EventEmitter {
   async reVerify(takeName) {
     const take = this.takes.get(takeName);
     if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status === TAKE_STATUS.ABORTED) {
+      throw new Error(`cannot re-verify an aborted take (${takeName}) — it never rolled`);
+    }
     if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) {
       throw new Error(`cannot re-verify a ${take.status} take (${takeName}) — verify is in flight`);
     }
@@ -374,6 +407,9 @@ export class TakeManager extends EventEmitter {
   async verifyPreview(takeName) {
     const take = this.takes.get(takeName);
     if (!take) throw new Error(`unknown take: ${takeName}`);
+    if (take.status === TAKE_STATUS.ABORTED) {
+      throw new Error(`cannot preview verify of an aborted take (${takeName}) — it never rolled`);
+    }
     if (take.status === TAKE_STATUS.RECORDING || take.status === TAKE_STATUS.FINALIZING) {
       throw new Error(`cannot preview verify of an in-flight take (${takeName}): verify owns it`);
     }
@@ -547,6 +583,13 @@ export class TakeManager extends EventEmitter {
         const take = this.takes.get(p.takeName);
         if (!take) continue;
         if (take.status === TAKE_STATUS.RECORDING) take.status = TAKE_STATUS.FINALIZING;
+        take.endedAt = p.endedAt ?? take.endedAt;
+      } else if (rec.type === 'take-aborted') {
+        // A zero-roll take's abort (review finding 2): replay keeps it
+        // terminal so a restart never revives it as in-flight.
+        const take = this.takes.get(p.takeName);
+        if (!take) continue;
+        if (take.status === TAKE_STATUS.RECORDING) take.status = TAKE_STATUS.ABORTED;
         take.endedAt = p.endedAt ?? take.endedAt;
       } else if (rec.type === 'take-verified' || rec.type === 'take-degraded') {
         const take = this.takes.get(p.takeName);

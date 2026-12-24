@@ -1350,6 +1350,16 @@ export class FleetOrchestrator extends EventEmitter {
       } catch (e) {
         this.emit('tag-error', { takeName: takeRecord.takeName, error: e.message });
       }
+    } else {
+      // Review finding 2: zero decks rolled — the take never became a
+      // recording. Mark it ABORTED (terminal, persisted like every other
+      // take transition) so it never shadows the next real take:
+      // activeTake, stopAll, auto-stop, and tag anchoring all key off take
+      // status. fleetMode stays put (IDLE — a RECORDING fleet was refused
+      // before the roll), and no Start tag is captured for a dead take.
+      const firstError = results.find((r) => r.error)?.error ?? null;
+      const reason = `no deck confirmed the roll (${results.length} participant${results.length === 1 ? '' : 's'}${firstError ? `; first failure: ${firstError}` : ''})`;
+      await this.takeManager.abortTake(takeRecord.takeName, reason);
     }
     this.emit('fleet-event', { type: 'record-all', take: takeRecord.takeName, results, gate });
     return {
