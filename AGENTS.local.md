@@ -14,7 +14,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Definition of done
 
-- [x] Tests pass: `npm test` (237 tests as of 2026-12-23; keep green each milestone)
+- [x] Tests pass: `npm test` (246 tests as of 2026-12-24; keep green each milestone)
 - [ ] Lint/type checks: none configured yet (add when tooling lands)
 - [ ] Documentation updated for any change to behavior, configuration, or public interface (plan / architecture / findings in the same change)
 - [ ] Bench-touching probes run read-only-clean (e.g. `node probes/tc-compare.js`)
@@ -25,9 +25,9 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 | Target | Architecture | Verified by | Notes (yours — preserved on update) |
 |---|---|---|---|
-| Windows | x64 | this dev machine — 215/215 at 2862c6b (2026-12-22) | Dev machine is Windows x64; long paths >260 chars fail unless enabled. |
+| Windows | x64 | this dev machine — 246/246 at b7c24f0 (2026-12-24) | Dev machine is Windows x64; long paths >260 chars fail unless enabled. |
 | Linux | x64 | WSL Ubuntu 26.04, Node 26.15.1 — 215/215 at 2862c6b (2026-12-22) | Filename case is significant: ESM import specifiers must match on-disk case. |
-| Linux (Raspberry Pi) | ARM64 | Bitwhiz + Bitsplit (Pi 5, aarch64), Node 26.15.1 — 215/215 at 2862c6b (2026-12-22) | **Confirmed host candidate (Kevin 2026-12-08).** v1 keeps zero native deps (JSONL persistence) so ARM64 runs the same code; verified on both Pis, and both carry fleet access for live-daemon checks. |
+| Linux (Raspberry Pi) | ARM64 | Bitwhiz + Bitsplit (Pi 5, aarch64), Node 26.15.1 — Bitsplit 246/246 at b7c24f0 (2026-12-24); Bitwhiz last 215/215 at 2862c6b (2026-12-22) | **Confirmed host candidate (Kevin 2026-12-08).** v1 keeps zero native deps (JSONL persistence) so ARM64 runs the same code; verified on both Pis, and both carry fleet access for live-daemon checks. |
 
 Target-specific notes:
 
