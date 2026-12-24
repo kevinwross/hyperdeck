@@ -108,6 +108,7 @@ export class FleetOrchestrator extends EventEmitter {
     this.tagManager = null;
     this.eventStore = null; // audit-trail appends (decision events), task-2
     this.eventId = null;
+    this.log = logger ?? NOOP_LOGGER;
     // Fire-and-forget tag backfills (event-store writes): tracked so stop()
     // settles them before teardown — a dangling append races cleanup.
     this._backfills = new Set();
@@ -124,7 +125,6 @@ export class FleetOrchestrator extends EventEmitter {
         readClips: (uniqueId) => this._readClips(uniqueId),
         readActiveDisk: (uniqueId) => this._readActiveDisk(uniqueId),
       });
-      this.log = logger ?? NOOP_LOGGER;
       this.tagManager = new TagManager({ eventStore, eventId });
       // Tag mutations reach WS clients through the fleet-event channel.
       this.tagManager.on('tag', (evt) => this.emit('fleet-event', evt));
@@ -514,7 +514,7 @@ export class FleetOrchestrator extends EventEmitter {
       throw new Error('tag capture requires a label (preset labels live in settings.tagLabels)');
     }
 
-    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const master = this._tcAnchorSession();
     const tcJson = await master.getTimecode();
     const absTc = tcJson?.display;
     const masterUid = this._uid(master);
@@ -545,7 +545,7 @@ export class FleetOrchestrator extends EventEmitter {
    * @param {object} take the take record (read-only here)
    */
   async _captureStartTag(take) {
-    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const master = this._tcAnchorSession();
     const tcJson = await master.getTimecode();
     const absTc = tcJson?.display;
     const masterUid = this._uid(master);
@@ -587,7 +587,7 @@ export class FleetOrchestrator extends EventEmitter {
       this.log.warn('tag', `Start tag not synthesized for ${take.takeName}: no verified startTc`, { takeName: take.takeName });
       return 'skipped-unverified';
     }
-    const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+    const master = this._tcAnchorSession();
     const masterUid = master ? this._uid(master) : null;
     const masterDeck = take.decks.find((d) => d.uniqueId === masterUid) ?? take.decks[0];
     let fps = take.decks.find((d) => d.fps)?.fps ?? null;
@@ -667,7 +667,7 @@ export class FleetOrchestrator extends EventEmitter {
     }
     const fps = take.decks.find((d) => d.fps)?.fps
       ?? (await (() => {
-        const master = (this.tcMasterDeckId && this._findSession(this.tcMasterDeckId)) || [...this.sessions.values()][0];
+        const master = this._tcAnchorSession();
         return master.getFps();
       })());
     const startFrames = tcToFrames(take.startTc, fps);
@@ -727,6 +727,41 @@ export class FleetOrchestrator extends EventEmitter {
       if (this._uid(s) === uniqueId) return s;
     }
     return null;
+  }
+
+  /**
+   * The TC master's configuration state (review finding 3): `active` is true
+   * only when the configured master id resolves to a live session — the D-1
+   * master-abort tier keys off it. `reason` names why the tier cannot fire
+   * when it is not: unconfigured (the shipped settings default) or stale
+   * (the id points at a deck no longer in the roster). The fallbacks are
+   * deliberate and warned at their use sites (gate, tag anchoring) and
+   * surfaced in snapshot.tcMaster — the degradation is never silent.
+   * @returns {{configured: boolean, active: boolean, reason: string|null}}
+   */
+  _tcMasterStatus() {
+    if (!this.tcMasterDeckId) {
+      return { configured: false, active: false, reason: 'tcMasterDeckId is unconfigured (settings default)' };
+    }
+    if (!this._findSession(this.tcMasterDeckId)) {
+      return { configured: true, active: false, reason: `tcMasterDeckId "${this.tcMasterDeckId}" does not resolve to a deck in the roster (stale)` };
+    }
+    return { configured: true, active: true, reason: null };
+  }
+
+  /**
+   * The deck tags anchor to: the configured TC master when it resolves to a
+   * live session, else the first roster deck. The fallback is deliberate
+   * (Kevin's loud-fallback decision, review finding 3): keep it working,
+   * make it explicit — warned here and surfaced in snapshot.tcMaster / the
+   * gate's masterTier, never silent.
+   */
+  _tcAnchorSession() {
+    const master = this.tcMasterDeckId ? this._findSession(this.tcMasterDeckId) : null;
+    if (master) return master;
+    const status = this._tcMasterStatus();
+    this.log.warn('tag', `tag anchor falls back to the first roster deck — ${status.reason}`, { tcMasterDeckId: this.tcMasterDeckId });
+    return [...this.sessions.values()][0];
   }
 
   async _readClips(uniqueId) {
@@ -1082,6 +1117,12 @@ export class FleetOrchestrator extends EventEmitter {
       match: { ...this.matchState },
       autoStop: this.autoStopSnapshot(),
       tcMasterDeckId: this.tcMasterDeckId,
+      // Review finding 3: master-abort tier visibility. `tcMaster.active` is
+      // true only when the configured master resolves to a live deck;
+      // `reason` names why the D-1 master tier cannot fire when it is not.
+      // The fallbacks (record proceeds, tags anchor to the first roster
+      // deck) are deliberate and warned — see _tcMasterStatus.
+      tcMaster: this._tcMasterStatus(),
       settings: { tagLabels: this.tagLabels, preRollSec: this.preRollSec },
       // R-42 / T6.2: the visible STILL RECORDING state — decks whose stop
       // failed retries; null once a clean stop clears it.
@@ -1174,6 +1215,16 @@ export class FleetOrchestrator extends EventEmitter {
     const slaveBad = badDecks.filter((u) => u !== masterUid);
     const spreadBad = spreadSec !== null && spreadSec > toleranceSec;
 
+    // Review finding 3: the master-abort tier is only meaningful when the
+    // configured master resolves to a live deck. An unconfigured (shipped
+    // default) or stale master id silences the tier — that silence is
+    // logged and rides in the gate result, never taken quietly. The gate
+    // still proceeds: this warns, it does not refuse (Kevin, 2026-12-23).
+    const masterStatus = this._tcMasterStatus();
+    if (!masterStatus.active) {
+      this.log.warn('gate', `TC master tier inactive — ${masterStatus.reason}; the D-1 master-abort tier cannot fire this roll`, { tcMasterDeckId: this.tcMasterDeckId });
+    }
+
     const result = {
       mode,
       badDecks,
@@ -1182,6 +1233,7 @@ export class FleetOrchestrator extends EventEmitter {
       reason: null,
       degraded: false,
       verdict: 'proceed',
+      masterTier: masterStatus.active ? 'active' : `inactive (${masterStatus.reason})`,
     };
     // R-48 / T6.4: record-start capacity guard, checked before TC health —
     // a full card is a reason not to roll regardless of clock health. An
