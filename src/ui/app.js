@@ -1534,7 +1534,15 @@ function routeWsMessage(msg) {
 
 function updateDeckCardFor(deck) {
   const card = cardEls.get(deckKey(deck));
-  if (card && cachedState) updateDeckCard(card, deck, cachedState);
+  if (card && cachedState) { updateDeckCard(card, deck, cachedState); return; }
+  // Card miss means the deck's identity moved under the cache: a card built
+  // before the deck's uniqueId arrives is keyed by deckKey's name/host
+  // fallback, so the uid-bearing push cannot find it — and the cachedState
+  // roster entry is stale by the same mismatch (its index lookup uses the
+  // same key), so re-rendering from cache would drop the push anyway.
+  // Reconcile through the full snapshot path instead. The uid-keyed steady
+  // state always hits the cache above.
+  if (cachedState) refreshSoon();
 }
 
 // Fleet events worth a loud toast (everything else just refreshes).
