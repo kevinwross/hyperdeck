@@ -51,7 +51,11 @@ export class TcMonitor extends EventEmitter {
     this.toleranceSec = toleranceSec;
     this.defaultFps = defaultFps;
     this.lastLockstepAt = null; // epoch ms of last verified lockstep (R-40 freshness input)
-    this.lastSpreadSec = null;
+    this.lastSpreadSec = null; // participant-scoped spread of the last freshness update (observability pairing)
+    // Gate-participant predicate (orchestrator registers solo exclusion):
+    // freshness rolls up over the predicate's matches only; null = every
+    // session participates (standalone monitors keep whole-fleet semantics).
+    this._participantFilter = null;
     this._state = new Map(); // session → entry (identity key; uniqueId can change on resync)
     this._fpsCache = new Map();
     this._timer = null;
@@ -106,6 +110,29 @@ export class TcMonitor extends EventEmitter {
     this._fpsCache.delete(session);
   }
 
+  /**
+   * Register the gate-participant predicate (the orchestrator registers
+   * "not solo"). Freshness (`lastLockstepAt`) is computed over the
+   * predicate's matches only — a solo deck's health or divergence must
+   * never block the R-40 freshness gate, or every fleet record pays the
+   * full two-sample gate (review finding 5). The fleet-wide spread stays
+   * in the ring and the sample event for observability. Pass null to
+   * restore whole-fleet semantics.
+   */
+  setParticipantFilter(fn) {
+    if (fn !== null && typeof fn !== 'function') throw new Error('participant filter must be a function or null');
+    this._participantFilter = fn;
+  }
+
+  /** Sample results narrowed to the gate participants (results align with this.sessions by index). */
+  _participantResults(results) {
+    if (!this._participantFilter) return results;
+    return this.sessions
+      .map((s, i) => [s, results[i]])
+      .filter(([s]) => this._participantFilter(s))
+      .map(([, r]) => r);
+  }
+
   _tick() {
     if (!this._running) return;
     // Overlap guard: a slow sample delays the next tick, never stacks.
@@ -126,20 +153,26 @@ export class TcMonitor extends EventEmitter {
   async sampleOnce() {
     return this._serialized(async () => {
       const results = await Promise.all(this.sessions.map((s) => this._sampleDeck(s)));
-      const spread = lockstepSpreadSec(
-        results.map((r) => ({ seconds: r.health === HEALTH.OK || r.health === HEALTH.UNKNOWN ? r.seconds : null }))
-      );
+      const readable = (r) => ({ seconds: r.health === HEALTH.OK || r.health === HEALTH.UNKNOWN ? r.seconds : null });
+      // Fleet-wide spread: observability only (ring + /api/monitor rollup).
+      const spread = lockstepSpreadSec(results.map(readable));
       const ok = spread !== null && spread <= this.toleranceSec;
       const at = Date.now();
       // "Last verified in lockstep" requires PROVEN health: a first sample is
       // UNKNOWN (advancing unproven) and must not satisfy the R-40 freshness
-      // gate, or a cold-start take would skip the full gate. A single-deck
-      // fleet has no spread to prove — its own health is the lockstep
-      // statement (the gate's spread tier is vacuously satisfied there).
-      const allOk = results.every((r) => r.health === HEALTH.OK);
-      if (allOk && (results.length === 1 || ok)) {
+      // gate, or a cold-start take would skip the full gate. Freshness
+      // reflects GATE PARTICIPANTS only (review finding 5): the
+      // orchestrator registers solo decks as non-participants, so a solo
+      // deck's health or divergence never blocks lastLockstepAt. A
+      // single-participant fleet has no spread to prove — its own health is
+      // the lockstep statement (the gate's spread tier is vacuously
+      // satisfied there), same as a single-deck fleet.
+      const participants = this._participantResults(results);
+      const participantSpread = lockstepSpreadSec(participants.map(readable));
+      const allOk = participants.every((r) => r.health === HEALTH.OK);
+      if (allOk && (participants.length === 1 || (participantSpread !== null && participantSpread <= this.toleranceSec))) {
         this.lastLockstepAt = at;
-        this.lastSpreadSec = spread;
+        this.lastSpreadSec = participantSpread;
       }
       const lockstep = { spreadSec: spread, ok, toleranceSec: this.toleranceSec, at };
       this.emit('sample', { results, lockstep });

@@ -98,6 +98,12 @@ export class FleetOrchestrator extends EventEmitter {
     }
     this.monitor = new TcMonitor({ sessions: [...this.sessions.values()], intervalMs: monitorIntervalMs });
     this.monitor.on('error', (e) => this.emit('monitor-error', e));
+    // Review finding 5: the monitor's freshness rollup (lastLockstepAt)
+    // reflects GATE PARTICIPANTS only — solo decks are not gate
+    // participants, so their health or divergence never blocks the R-40
+    // freshness gate (every fleet record would otherwise pay the full
+    // two-sample gate).
+    this.monitor.setParticipantFilter((session) => !this.isSolo(session));
     this.takeManager = null;
     this.tagManager = null;
     this.eventStore = null; // audit-trail appends (decision events), task-2
