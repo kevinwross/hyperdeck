@@ -150,7 +150,7 @@ Transitions: IDLE→ARMED (gate pass or FMS arm); ARMED→RECORDING (trigger); R
 ## 7. Playback pipeline
 
 - **PLAY (in READY):** per non-solo deck, seek to the take in-point (Ethernet `goto: timeline` via a per-deck TC→timeline map, or a bounded `playrange`), then play with `single clip: true` / bounded playrange so **one take per PLAY** (R-47/D-2); apply the fleet speed preset.
-- **Tag click (D-21):** when the fleet is **not** recording/playing, seek to `tag − preRoll` (clamped to clip bounds, D-22) and enter READY; PLAY still starts playback. During recording/playing the click does not seek.
+- **Tag click (D-21):** when the fleet is **not** recording/playing, seek to `tag − preRoll` (clamped to clip bounds, D-22) and enter READY; PLAY still starts playback. During recording/playing the click does not seek. The seek target is further clamped into the **fleet TC window** (latest clip start → earliest clip end across the included decks, D-25) so every included deck lands on the same TC valid inside its own clip; decks whose start deviates from the take start by more than 2 s are excluded by name and reason (never commanded).
 - **End-of-playback:** detect return to `preview`; a **solo** deck stops at the end of its current clip and does not advance (R-32); fleet decks likewise bounded to the take (D-2).
 - **Speed** change mid-play is fleet-wide (R-22).
 
