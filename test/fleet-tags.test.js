@@ -113,8 +113,11 @@ test('loadTag on idle seeks tag − preRoll (clamped, D-22), enters READY, sets 
 
   const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
   const early = await orch.captureTag({ label: 'early' }); // offset ≈ 0 (< preRoll)
-  await sleep(3500);
-  const mid = await orch.captureTag({ label: 'mid' }); // offset ≈ 210 fr (> preRoll)
+  // The mid tag must land > preRoll into the take: wait on the take's own
+  // clock past preRoll + margin instead of a fixed 3500 ms sleep.
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(take.startedAt) >= 3000, { timeout: 15000 });
+  const mid = await orch.captureTag({ label: 'mid' }); // offset ≈ 180 fr (> preRoll)
   await orch.stopAll({ verifyDelayMs: 50 });
   await orch.takeManager.settle();
   // The backfill fills tags one at a time (each persists before the next):
@@ -126,7 +129,6 @@ test('loadTag on idle seeks tag − preRoll (clamped, D-22), enters READY, sets 
   );
   await orch.tagManager.settle();
 
-  const take = orch.takeManager.takes.get(rec.take.takeName);
   const session = [...orch.sessions.values()][0];
   const map = await orch._buildMap(session);
 
@@ -162,8 +164,11 @@ test('loadTag on idle seeks tag − preRoll (clamped, D-22), enters READY, sets 
 
 test('loadTag excludes empty-timeline decks and stays READY on the rest (field round 13)', async (t) => {
   const { fleet, orch } = await bootOrchestrator(t, { decks: 3, settings: { preRollSec: 2 } });
-  await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
-  await sleep(3500);
+  const rec = await orch.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  // A real mid-take offset, waited on the take's own clock instead of a
+  // fixed 3500 ms sleep.
+  const take = orch.takeManager.takes.get(rec.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(take.startedAt) >= 3000, { timeout: 15000 });
   const mid = await orch.captureTag({ label: 'mid' });
   await orch.stopAll({ verifyDelayMs: 50 });
   await orch.takeManager.settle();

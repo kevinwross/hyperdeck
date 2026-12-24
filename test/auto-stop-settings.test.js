@@ -104,7 +104,13 @@ test('auto-stop: extend pushes the deadline out; toggle-off never fires', async 
   const snapOff = await (await fetch(`${base}/api/state`)).json();
   assert.equal(snapOff.autoStop.on, false);
   await post(base, '/api/fleet/record', {});
-  await sleep(3200);
+  // The behavior is genuinely time-based (a disabled budget must never stop
+  // the fleet): wait on the take's own elapsed clock — the field the
+  // auto-stop tick reads — past the disabled budget plus one 1 s tick
+  // period, so a misfiring tick would already have fired. Polls with a loud
+  // timeout instead of sleeping a fixed 3200 ms.
+  const activeOff = orchestrator.takeManager.activeTake;
+  await waitFor(() => (Date.now() - Date.parse(activeOff.startedAt)) / 1000 >= 3.2, { timeout: 15000 });
   assert.equal(orchestrator.fleetMode, 'RECORDING', 'auto-stop off never stops the fleet');
   assert.equal(events.filter((e) => e.type === 'auto-stop').length, 0);
   await post(base, '/api/fleet/stop', {});
@@ -116,12 +122,22 @@ test('auto-stop: extend pushes the deadline out; toggle-off never fires', async 
   assert.equal(orchestrator.autoStop.budgetSec, 12);
   const rec = await post(base, '/api/fleet/record', {});
   assert.equal((await rec.json()).ok, true);
-  await sleep(3200);
+  // Past the OLD 2 s deadline — waited on the take's own clock (disabled
+  // budget + one tick period) instead of a fixed sleep — the extended
+  // budget must still hold.
+  const active = orchestrator.takeManager.activeTake;
+  await waitFor(() => (Date.now() - Date.parse(active.startedAt)) / 1000 >= 3.2, { timeout: 15000 });
   assert.equal(orchestrator.fleetMode, 'RECORDING', 'extended budget survives past the old deadline');
-  // Remaining seconds are visible in the snapshot while recording.
+  // Remaining seconds are visible in the snapshot while recording and are
+  // derived from the extended budget: assert the countdown against the
+  // take's own clock (elapsed read AFTER the fetch, so the lower bound is
+  // exact), not a wall-clock constant.
   const snap = await (await fetch(`${base}/api/state`)).json();
-  assert.ok(snap.autoStop.remainingSec > 0 && snap.autoStop.remainingSec <= 12,
-    `remaining in budget (got ${snap.autoStop.remainingSec})`);
+  const elapsedSec = (Date.now() - Date.parse(active.startedAt)) / 1000;
+  assert.equal(snap.autoStop.budgetSec, 12, 'the snapshot carries the extended budget');
+  assert.ok(snap.autoStop.remainingSec !== null, 'countdown visible while RECORDING');
+  assert.ok(snap.autoStop.remainingSec >= 12 - elapsedSec && snap.autoStop.remainingSec <= 12,
+    `remaining tracks the extended budget (got ${snap.autoStop.remainingSec} at ${elapsedSec.toFixed(1)} s elapsed)`);
   await post(base, '/api/fleet/stop', {});
   await orchestrator.takeManager.settle();
 });

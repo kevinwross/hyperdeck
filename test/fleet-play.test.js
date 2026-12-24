@@ -48,7 +48,11 @@ async function boot(t, { decks = 2 } = {}) {
 async function makeTake(orch, { event = 'ev', round = 'r', match = 1, take = 1, runMs = 700 } = {}) {
   const rec = await orch.recordAll({ event, round, match, take, commandedDurationSec: runMs / 1000 });
   assert.equal(rec.ok, true, 'recordAll must roll');
-  await sleep(runMs);
+  // Let the take run its commanded duration: wait on the take's own clock
+  // (startedAt) instead of a fixed sleep — a state-derived lower bound that
+  // fails loudly on expiry instead of drifting with host load.
+  const running = orch.takeManager.takes.get(rec.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(running.startedAt) >= runMs, { timeout: runMs + 10000 });
   const stop = await orch.stopAll({ verifyDelayMs: 50 });
   assert.deepEqual(stop.stillRecording, []);
   await orch.takeManager.settle();
@@ -102,6 +106,10 @@ test('playTake: bounded one-take play, end detected, playrange cleared after (R-
   // End-of-playback: the take is ~0.7 s long; the watcher must detect the
   // return to not-playing, clear the playranges, and return the fleet to IDLE.
   await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+  // The watcher flips the fleet to IDLE BEFORE the audit append and the
+  // broadcast land, so poll for the event instead of assuming it arrived
+  // with IDLE (the flake seen under back-to-back runs).
+  await waitFor(() => events.some((e) => e.type === 'playback-ended'), { timeout: 5000 });
   assert.ok(events.some((e) => e.type === 'playback-ended'), 'playback-ended must be emitted');
   for (const s of sessions) {
     assert.equal(await s.getPlayRange(), null, 'playrange must be cleared after play');
@@ -134,12 +142,20 @@ test('fleet speed: presets apply fleet-wide; mid-play change takes effect (R-22/
     const pb = await s.getPlayback();
     assert.equal(pb.speed, 0.5, 'slow-mo preset must apply');
   }
-  // Position advances at half rate: ~9 frames in 300 ms (tolerance ±5).
+  // Position advances at half rate. The fake derives playback position from
+  // the wall clock (anchor + elapsed × 60 fps × speed), so the robust
+  // assertion is the observed RATE: a fixed frame window after a fixed sleep
+  // breaks on a loaded host where the sleep overshoots. Half speed must stay
+  // far below 1× (60 fps) and clearly above a stall.
   const p1 = (await sessions[0].getPlayback()).position;
+  const t1 = Date.now();
   await sleep(300);
   const p2 = (await sessions[0].getPlayback()).position;
   const advanced = p2 - p1;
-  assert.ok(advanced >= 4 && advanced <= 14, `half-speed advance out of range: ${advanced} frames/300ms`);
+  const elapsedSec = (Date.now() - t1) / 1000;
+  assert.ok(advanced >= 4, `half-speed play must advance (got ${advanced} frames)`);
+  assert.ok(advanced / elapsedSec >= 15 && advanced / elapsedSec <= 45,
+    `half-speed advance rate out of range: ${(advanced / elapsedSec).toFixed(1)} fps over ${elapsedSec.toFixed(2)} s (expect ~30 = ½ × 60)`);
 
   // Mid-play change to 2x.
   const speeds = await orch.setSpeedFleet(200);
@@ -237,6 +253,10 @@ test('playback end persists and broadcasts the decision with its preview map (ta
   orch.on('fleet-event', (e) => broadcast.push(e));
   await orch.playTake({ takeName: take.takeName });
   await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+  // The broadcast rides AFTER the persisted decision record (the watcher
+  // awaits the audit append before emitting), so once the broadcast is
+  // visible the event-store read below is race-free.
+  await waitFor(() => broadcast.some((e) => e.type === 'playback-ended'), { timeout: 5000 });
   await orch.takeManager.settle();
 
   const events = await eventStore.readAll('test-event');

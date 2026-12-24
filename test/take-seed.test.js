@@ -89,7 +89,10 @@ test('a restarted daemon seeds the take counter past persisted take names', asyn
   const rec = await orch1.recordAll({ commandedDurationSec: 0.5 });
   assert.equal(rec.ok, true);
   assert.equal(rec.take.takeName, 'ev_r_1_1');
-  await sleep(500);
+  // Let the take run its commanded duration — on the take's own clock, not
+  // a fixed sleep, so the beat is a state-derived lower bound.
+  const take1 = orch1.takeManager.takes.get(rec.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(take1.startedAt) >= 500, { timeout: 10000 });
   await orch1.stopAll({ verifyDelayMs: 50 });
   await orch1.takeManager.settle();
   await orch1.stop();
@@ -105,7 +108,8 @@ test('a restarted daemon seeds the take counter past persisted take names', asyn
   const rec2 = await orch2.recordAll({ commandedDurationSec: 0.5 });
   assert.equal(rec2.ok, true);
   assert.equal(rec2.take.takeName, 'ev_r_1_2', 'second session takes the next free name');
-  await sleep(500);
+  const take2 = orch2.takeManager.takes.get(rec2.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(take2.startedAt) >= 500, { timeout: 10000 });
   await orch2.stopAll({ verifyDelayMs: 50 });
   await orch2.takeManager.settle();
 
@@ -137,7 +141,8 @@ test('startup replay rebuilds verified takes from the event log', async (t) => {
   await waitFor(() => orch1.monitor.isFresh(2000));
   const rec = await orch1.recordAll({ commandedDurationSec: 0.5 });
   assert.equal(rec.ok, true);
-  await sleep(500);
+  const take1 = orch1.takeManager.takes.get(rec.take.takeName);
+  await waitFor(() => Date.now() - Date.parse(take1.startedAt) >= 500, { timeout: 10000 });
   await orch1.stopAll({ verifyDelayMs: 50 });
   await orch1.takeManager.settle();
   await orch1.stop();
