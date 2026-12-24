@@ -309,7 +309,7 @@ dynamic range: {"off", "Rec709", "Rec2020_SDR", "HLG", "ST2084_300", "ST2084_500
 reference locked: {"false", "true"}
 ```
 - `timecode` = timecode within the current timeline for playback, or the clip for record. `display timecode` = what the front panel shows; the two differ in some deck modes.
-- **`reference locked`** reports genlock/reference lock state per deck — the field to monitor when verifying a synced rack.
+- **`reference locked`** reports genlock/reference lock state per deck — the field to monitor when verifying a synced rack. **[Correction 2026-12-23 — do not monitor this field for TC sync: it is not a TC indicator and read false throughout a perfectly TC-synced rack (handoff.md Update 2026-12-07; `hyperdeck-plan.md` §2). TC sync is proven by the pre-take lockstep sample, findings §11/§12.]**
 - Async transport notifications are **disabled by default**; when enabled via `notify: transport:`, transport changes generate **`508 transport info:`** with the same parameters.
 
 ---
