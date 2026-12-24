@@ -372,6 +372,7 @@ function fleetShuttleCommit(pct) {
   const frames = shuttlePctToFrames(pct, t.durationFrames);
   if (frames === null || !fps) { toast('Fleet shuttle: TC math unavailable (no fps sample)', true); return; }
   const startFrames = tcToFrames(t.startTc, fps);
+  if (startFrames === null) { toast(`Fleet shuttle: ${t.takeName} start TC unreadable (${t.startTc})`, true); return; }
   const tc = formatFrames(startFrames + frames, fps);
   postJson('/api/fleet/seek', { tc })
     .then((r) => { if (!r.ok) toast(`shuttle: ${r.failed.length} deck(s) missed (${r.failed.map((f) => f.error ?? f.delta).join(', ')})`, true); })
@@ -1065,7 +1066,9 @@ function wireDeckCard(card, deck) {
         return;
       }
       const frames = shuttlePctToFrames(pct, t.durationFrames);
-      const tc = formatFrames(tcToFrames(t.startTc, fps) + frames, fps);
+      const startFrames = tcToFrames(t.startTc, fps);
+      if (startFrames === null) { toast(`${key}: ${t.takeName} start TC unreadable (${t.startTc})`, true); return; }
+      const tc = formatFrames(startFrames + frames, fps);
       try {
         const r = await deckControl(live.uniqueId, { action: 'seek', tc });
         if (!r.ok) toast(`${key}: shuttle landing off by ${r.delta} frames`, true);
