@@ -26,7 +26,7 @@ A controller for a rack of **4–12 Blackmagic HyperDeck** recorders (one per ca
 
 (From `docs/empirical-findings.md`; re-stated here so the plan is self-contained.)
 
-- **Ethernet = control plane + frame-exact positioning** (`goto: timeline`, `jog: timecode` — verified exact; forward direction; reverse-jog frame-exactness is a pending bench check). **REST/websocket = status, verification, events.**
+- **Ethernet = control plane + frame-exact positioning** (`goto: timeline`, `jog: timecode` — verified exact; forward direction; reverse-jog frame-exactness is a pending bench check, E-20). **REST/websocket = status, verification, events.**
 - **Record ack ≠ rolling** (Ethernet 1.0–5.1 s; REST 0.09–5.1 s): poll record state; never time from acks.
 - **TC daisy chain verified** (`.153` master → 3 slaves, ≤1 frame at 1080p60). `reference locked` is **not** a TC indicator. Two silent failure modes (frozen TC, zero-on-disconnect) require **pre-take lockstep sampling** and **post-take `startTimecode` cross-checks** (§11/§12).
 - **Keyframe grid = 1 s of footage** (`clip_start + fps·k`), verified on 8.5.2 and 9.0.2, H.264Medium, 30 & 60 fps. Not exposed via API; readback is source of truth. REST positioning is keyframe-quantized; Ethernet is exact.
@@ -87,11 +87,12 @@ IDs are preserved from the interview for traceability. Grouped by subsystem.
 
 | ID | Requirement |
 |---|---|
+| R-16 | **Switcher-fed monitoring:** the deck outputs feed a video switcher and the operator watches all feeds simultaneously (§1) — fleet-wide updates must land near-simultaneously so the switcher view stays coherent. |
 | R-10 | **Shuttle = absolute drag scrubber** across the current clip (typical clip ~00:02:40:00; drag spans start→end). Deck positions update ~**every 100 ms** (rate to be determined by experiment). Decks shuttle through the video and their **outputs show the landed frame** — operators watch all feeds via the switcher simultaneously (R-16), so fleet updates must be near-simultaneous. |
 | R-14 | Shuttle replaces the spring-loaded ring (hard to simulate as a knob); **jog = mouse wheel** for frame-level fine adjustment. Vocabulary per editing convention: *jog* = frame-by-frame precision, stops when you stop; *shuttle* = rapid traversal. **Validate ergonomics in practice.** |
 | R-15 | **During playback:** no fleet shuttle. Playback **speed changes are allowed** (preset buttons vs slider — TBD by experiment). **Per-deck shuttle/jog during playback is enabled via solo** (see R-24/R-28). |
 | R-24 | **"Different angle" narrative:** producer solos one deck mid-playback and queues a different camera angle on it via the bottom-UI deck controls, while the rest of the fleet plays on. |
-| R-17 | Reverse playback exists but jumps keyframes in reverse (forward plays frame-by-frame); reverse is not useful for display but works for jogging; reverse jog steps in keyframe increments. **Keyframe frequency is already answered by the verified model: 1 s grid** (findings §1/§10); not API-readable — use the verified constant + readback. Pending bench check: Ethernet `jog: timecode: −TC` frame-exactness (only forward verified). |
+| R-17 | Reverse playback exists but jumps keyframes in reverse (forward plays frame-by-frame); reverse is not useful for display but works for jogging; reverse jog steps in keyframe increments. **Keyframe frequency is already answered by the verified model: 1 s grid** (findings §1/§10); not API-readable — use the verified constant + readback. Pending bench check (E-20): Ethernet `jog: timecode: −TC` frame-exactness (only forward verified). |
 
 ### 3.6 Playback & speed
 
@@ -206,7 +207,7 @@ Two interactive single-file prototypes were built and iterated with Kevin on 202
 ### 4.5 Shared transport semantics (deck + fleet)
 
 - **Shuttle = absolute drag scrubber** across the clip (0–100 %), with a position readout; the fleet version updates all decks near-simultaneously (switcher-fed monitors, R-16). Tick rate ~100 ms is a guess — experiment (§6.1).
-- **Jog = self-centering track:** drag to jog (**1 px = 1 frame**), release to recenter; **wheel up = +1 frame**, **wheel down = −1 keyframe (−60 @60 fps)** — asymmetric on purpose, mirroring hardware reverse keyframe quantization (R-17). `<<<` / `>>>` hints above the track. **Contingent:** the −1-keyframe reverse step assumes reverse jog is keyframe-quantized; if the reverse-jog experiment (§6.1/E-?) shows frame-exact reverse, switch to symmetric stepping with a step-size fallback.
+- **Jog = self-centering track:** drag to jog (**1 px = 1 frame**), release to recenter; **wheel up = +1 frame**, **wheel down = −1 keyframe (−60 @60 fps)** — asymmetric on purpose, mirroring hardware reverse keyframe quantization (R-17). `<<<` / `>>>` hints above the track. **Settled:** the reverse step is −1 keyframe (−60 @60 fps) — `jogStepFrames` in `src/shared/ui-model.js` (+1 forward / −60 backward) — committed as the relative `jog: timecode: ±TC` command; reverse-jog frame-exactness on hardware is unmeasured (E-20), and a frame-exact result would reopen symmetric stepping as a design revisit.
 - **During playback:** shuttle + jog gray out (fleet); per-deck shuttle/jog during playback is enabled via **solo** (R-15/R-24).
 - **Solo / auto-fleet** per deck (R-28/R-29): solo disables fleet commands for that deck; auto-fleet rejoins at the next synchronizing action; **fleet stop overrides solo** (R-31); rejoin re-runs the TC gates + resets speed (R-34).
 
@@ -258,6 +259,7 @@ A methodical register so the plan can be finalized issue-by-issue. Status key: *
 | E-17 | **Non-chainable deck TC behaviour** (internal NTP/local TC vs chain; drift/proximity; timezone effect) — when the non-TC hardware arrives | R-53 / D-17 implementation | P2 (pending hardware) |
 | E-18 | **NTP / clock control — mechanism confirmed to exist:** the BMD HyperDeck setup tool has an NTP panel with a **Set** button that updates the clock (Kevin 2026-12-08), so a mechanism exists. Dig it out: capture the tool's traffic when pressing Set (reveals endpoint/protocol) or probe undocumented endpoints; also **confirm whether decks NTP-sync on power-up** (if always, runtime forcing may be unnecessary). Fallback: LAN NTP server on the controller host. | R-53 internal-clock accuracy; clock hygiene | P1 |
 | E-19 | **Record right after a take stop:** how long does a deck refuse/unconfirm `record` while finalizing the previous file? (bench-tags: `.238` HTTP 400 at ~8 s post-stop, then unconfirmed on re-run; other decks rolled) | E-6 record-start budget; FMS post-roll re-arm (T5.3); retry policy | P1 — bench 2026-12-08 (observed, window not measured): policy (b) flagged the deck and the take continued 3/4 (findings §15). bench-solo-fms: zero refusals with a ~4 s post-stop window across four record commands — window is seconds-scale and `.238` is deck-specific (findings §16). |
+| E-20 | **Reverse-jog frame-exactness:** does Ethernet `jog: timecode: −TC` land frame-exact or keyframe-quantized? (only forward verified; the shipped UI steps −1 keyframe backward via `jogStepFrames`, so the result confirms or corrects the R-17 hardware model and informs the jog-step design) | R-17 hardware-model confirmation; jog-step design revisit (symmetric vs keyframe stepping) | P2 |
 
 Ergonomics practice runs (drag/wheel, pre-roll value) are operator-feedback items, not bench experiments; they fold into the rehearsal checklist (R-50).
 
