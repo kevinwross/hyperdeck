@@ -8,8 +8,8 @@
 //      dead chain early; a unit we cannot sample is a unit we cannot prove
 //      synced (run-1 incident: a failed master read was ignored and the take
 //      stamped seconds-divergent start TCs).
-//   2. Pre-flight — stops anything already recording, waits for SDI signal,
-//      snapshots the clip list per unit.
+//   2. Pre-flight — aborts if any unit is already recording (never stops a
+//      live take), waits for SDI signal, snapshots the clip list per unit.
 //   3. Fan-out record — POST /transports/0/record {recording:true, clipName}
 //      to all units as simultaneously as possible; confirms roll on every
 //      unit (recording:true) and times each; records REC_SEC from the first
@@ -159,14 +159,18 @@ function tcToFrames(tc, fps) {
   }
   console.log('gate passed — all units advancing and lockstep\n');
 
-  // ---- 2. Pre-flight: not recording, signal present, clip snapshot ----
+  // ---- 2. Pre-flight: refuse if recording, signal present, clip snapshot ----
+  // Refuse, never stop: a probe pointed at a live deck must not kill an
+  // in-flight take. Check every unit first so all busy hosts are named.
+  const busy = [];
+  for (const [host] of HOSTS) {
+    if ((await isRecording(host)) === true) busy.push(host);
+  }
+  if (busy.length) {
+    console.error(`REFUSING TO RUN — already recording: ${busy.join(', ')}. Stop the recording first with the daemon or the runbook (docs/runbook.md); probes never stop a live take.`);
+    process.exit(1);
+  }
   for (const [host, role] of HOSTS) {
-    const rec = await isRecording(host);
-    if (rec === true) {
-      console.log(`${host}: ALREADY RECORDING — stopping first`);
-      await rest(host, 'POST', '/transports/0/stop');
-      await sleep(1000);
-    }
     let sig = null;
     for (let i = 0; i < 6 && (!sig || /none/i.test(sig)); i++) {
       sig = await inputSignal(host);

@@ -70,14 +70,16 @@ const masterSession = [...orch.sessions.values()].find((s) => s.host === masterH
 orch.tcMasterDeckId = masterSession.state.uniqueId;
 console.log(`  tc master: ${masterHost} = ${orch.tcMasterDeckId}`);
 
-// Preflight: nothing already recording; every deck has input signal.
+// Preflight: refuse if anything is already recording (a bench run never stops
+// a live take — stop it first with the daemon or the runbook); every deck has
+// input signal. Check all sessions first so every busy deck is named.
+const busy = [];
 for (const s of orch.sessions.values()) {
   const rec = await s.getRecord().catch(() => null);
-  if (rec && rec.recording === true) {
-    console.log(`  preflight ${s.host}: already recording — stopping first`);
-    const st = await s.stop();
-    if (!st.stopped) await fail(`${s.host} was recording and would not stop`);
-  }
+  if (rec && rec.recording === true) busy.push(s.host);
+}
+if (busy.length) await fail(`already recording: ${busy.join(', ')} — refusing to stop a live take; stop it first with the daemon or the runbook (docs/runbook.md)`);
+for (const s of orch.sessions.values()) {
   const fmt = await s.getInputVideoFormat().catch(() => null);
   if (!fmt || /none/i.test(fmt)) await fail(`${s.host}: no input signal (${fmt})`);
   console.log(`  preflight ${s.host}: input=${fmt}`);

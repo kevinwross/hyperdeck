@@ -132,11 +132,11 @@ function parseEth(info) {
 async function main() {
   const result = { plane: PLANE, host: HOST, durationSec: DUR_SEC, polls: [], warnings: [], error: null };
 
-  // Guard: refuse to start on top of an existing recording.
+  // Guard: refuse to run on top of an existing recording — a probe never stops
+  // a live take. Abort here (exit 1, no stop command issued); stop the deck
+  // first with the daemon or the runbook.
   if (await isRecording()) {
-    result.warnings.push('deck was already recording — stopped it first');
-    await rest('POST', '/transports/0/stop');
-    for (let i = 0; i < 20 && await isRecording(); i++) await sleep(500);
+    throw new Error(`${HOST} is already recording — refusing to stop a live take; stop it first with the daemon or the runbook (docs/runbook.md)`);
   }
 
   const before = await clipSnapshot();
