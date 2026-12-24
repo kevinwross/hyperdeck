@@ -266,3 +266,28 @@ test('playback end persists and broadcasts the decision with its preview map (ta
   assert.ok(ended[0].payload.preview && typeof ended[0].payload.preview === 'object', 'the watcher\'s restore rides in the payload');
   assert.ok(broadcast.some((e) => e.type === 'playback-ended'), 'playback end also broadcasts');
 });
+
+// Shutdown-drain regression (the ENOTEMPTY teardown flake): the playback
+// watcher's iteration ends in an event-store append, so stop() must await the
+// in-flight iteration before resolving — otherwise the append outlives stop()
+// and races the temp-dir cleanup (or is lost at process exit). The tick is
+// gated here so the in-flight state is deterministic, not timing-dependent.
+test('stop() drains the in-flight watcher iteration before resolving', async (t) => {
+  const { orch } = await boot(t);
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  orch._watcherTick = async () => { await gate; };
+  orch._startWatcher();
+  try {
+    await sleep(300); // the 250 ms interval fires once and picks up the gated tick
+    let resolved = false;
+    const stopping = orch.stop().then(() => { resolved = true; });
+    await sleep(150);
+    assert.equal(resolved, false, 'stop() must wait for the in-flight watcher iteration');
+    release();
+    await stopping;
+    assert.equal(resolved, true, 'stop() resolves once the watcher iteration completes');
+  } finally {
+    release(); // never leave the gate dangling — the harness teardown stop() must not hang
+  }
+});

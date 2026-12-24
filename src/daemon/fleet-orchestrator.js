@@ -148,9 +148,11 @@ export class FleetOrchestrator extends EventEmitter {
         if (!take.startTc || !this.tagManager) return;
         const fps = take.decks.find((d) => d.fps)?.fps ?? 60;
         const p = this.tagManager.backfillTakeStart(take.takeName, take.startTc, fps)
-          .catch((e) => {
+          .catch(async (e) => {
             this.emit('tag-error', { takeName: take.takeName, error: e.message });
-            this._auditDecision('tag-error', { takeName: take.takeName, error: e.message, phase: 'backfill' }, 'daemon:tag-backfill');
+            // Awaited so the backfill promise (tracked in _backfills, drained
+            // by stop()) does not resolve while its audit append is in flight.
+            await this._auditDecision('tag-error', { takeName: take.takeName, error: e.message, phase: 'backfill' }, 'daemon:tag-backfill');
           })
           .finally(() => this._backfills.delete(p));
         this._backfills.add(p);
@@ -2050,38 +2052,51 @@ export class FleetOrchestrator extends EventEmitter {
    * until none report playing, then clears playranges and returns the fleet
    * to IDLE. E-8's preview-vs-stopped nuance is bench-pending; `isPlaying()`
    * (Output mode with non-zero speed) is the detection signal for now.
+   *
+   * Each iteration is tracked in `this._watcherInflight` so stop() can await
+   * it: the playback-end branch ends in an event-store append and rides
+   * session operations, so it must complete before shutdown resolves —
+   * otherwise that append outlives stop() and races temp-dir cleanup (the
+   * ENOTEMPTY teardown flake) or is lost at process exit.
    */
   _startWatcher() {
     if (this._watcher) return;
-    this._watcher = setInterval(async () => {
-      try {
-        const probes = await Promise.allSettled(
-          [...this.sessions.values()]
-            .filter((s) => this._watchedDecks.has(this._uid(s)))
-            .map(async (session) => ({ uniqueId: this._uid(session), playing: await session.isPlaying() }))
-        );
-        const states = probes
-          .filter((r) => r.status === 'fulfilled')
-          .map((r) => r.value);
-        if (states.length > 0 && states.every((s) => s.playing === false)) {
-          this._stopWatcher();
-          await this.clearPlayRanges().catch(() => {});
-          // Natural playback end leaves the decks stopped + positioned →
-          // frozen position TC (findings §14); restore preview so the
-          // readouts return to the live chain TC (same restore stopAll does).
-          const preview = await this._restorePreview(states.map((s) => s.uniqueId));
-          this.loaded = null;
-          this._setFleetMode('IDLE');
-          // The restore result rides in the decision record (task-22): the
-          // watcher's restore is part of playback-end, not a separate call.
-          await this._auditDecision('playback-ended', { decks: states.map((s) => s.uniqueId), preview }, 'daemon:playback-watch');
-          this.emit('fleet-event', { type: 'playback-ended', decks: states.map((s) => s.uniqueId), preview });
-        }
-      } catch (e) {
-        this.emit('monitor-error', e); // watcher failures are loud, never silent
-      }
+    this._watcher = setInterval(() => {
+      const run = this._watcherTick();
+      this._watcherInflight = run;
+      run.finally(() => { if (this._watcherInflight === run) this._watcherInflight = null; });
     }, 250);
     this._watcher.unref?.();
+  }
+
+  /** One watcher iteration; tracked by _startWatcher so stop() drains it. */
+  async _watcherTick() {
+    try {
+      const probes = await Promise.allSettled(
+        [...this.sessions.values()]
+          .filter((s) => this._watchedDecks.has(this._uid(s)))
+          .map(async (session) => ({ uniqueId: this._uid(session), playing: await session.isPlaying() }))
+      );
+      const states = probes
+        .filter((r) => r.status === 'fulfilled')
+        .map((r) => r.value);
+      if (states.length > 0 && states.every((s) => s.playing === false)) {
+        this._stopWatcher();
+        await this.clearPlayRanges().catch(() => {});
+        // Natural playback end leaves the decks stopped + positioned →
+        // frozen position TC (findings §14); restore preview so the
+        // readouts return to the live chain TC (same restore stopAll does).
+        const preview = await this._restorePreview(states.map((s) => s.uniqueId));
+        this.loaded = null;
+        this._setFleetMode('IDLE');
+        // The restore result rides in the decision record (task-22): the
+        // watcher's restore is part of playback-end, not a separate call.
+        await this._auditDecision('playback-ended', { decks: states.map((s) => s.uniqueId), preview }, 'daemon:playback-watch');
+        this.emit('fleet-event', { type: 'playback-ended', decks: states.map((s) => s.uniqueId), preview });
+      }
+    } catch (e) {
+      this.emit('monitor-error', e); // watcher failures are loud, never silent
+    }
   }
 
   /** Low-space watch (T6.4 / R-48): poll the decks' storage telemetry on a
@@ -2136,13 +2151,22 @@ export class FleetOrchestrator extends EventEmitter {
   async stop() {
     this._stopAutoStopTimer();
     this._stopWatcher();
+    // Drain the watcher's in-flight iteration first: its playback-end branch
+    // ends in an event-store append and rides session operations, so it must
+    // complete before sessions close and shutdown resolves (else the append
+    // outlives stop() and races temp-dir cleanup / process exit).
+    if (this._watcherInflight) await this._watcherInflight.catch(() => {});
     this._stopStorageWatch();
     this.monitor.stop();
     await Promise.all([...this.sessions.values()].map((s) => s.close()));
     await this.takeManager?.settle();
-    // Tag backfills are event-store writes kicked off by verify — settle
-    // them last so persistence never outlives the shutdown.
+    // Tag backfills are event-store writes kicked off by verify — settle them
+    // before the tag drain so the appends they trigger are caught.
     if (this._backfills.size > 0) await Promise.allSettled([...this._backfills]);
+    // Tag mutations are event-store writes too (tag-added/updated/deleted/
+    // restored, backfilled Start anchors) — drain them so persistence never
+    // outlives the shutdown.
+    await this.tagManager?.settle();
   }
 }
 
