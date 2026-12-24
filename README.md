@@ -20,10 +20,12 @@ non-empty roster in `data/settings.json → decks[]`; simulate mode needs nothin
 
 | Document | Owns |
 |---|---|
+| `handoff.md` | Orientation + status + next steps — the first read for a fresh session |
 | `hyperdeck-plan.md` | Requirements (R-IDs), decisions (D-IDs), experiments (E-IDs) |
 | `hyperdeck-architecture.md` | Module layout, state machines, data contracts, route list |
 | `hyperdeck-impl.md` | Milestones, task acceptance, gates, running log |
 | `docs/empirical-findings.md` | Bench-verified deck behavior (the empirical truth) |
+| `bmd-hyperdeck.md` | Protocol reference distilled from both BMD manuals (33 sections) — required reading |
 | `docs/debugging-tools.md` | The diagnostic surface: what each route answers |
 | `docs/cua-testing.md` | Driving the UI through Computer Use (display trap, grid, fallbacks) |
 | `docs/runbook.md` | The operational session runbook |

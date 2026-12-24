@@ -20,7 +20,7 @@ detail; nothing here is duplicated.
 
 1. SET the event/match context (prefix grammar in the UI; `record prefix` on
    the deck side).
-2. REC rolls the fleet behind the pre-take gate (architecture §11 step 1–4).
+2. REC rolls the fleet behind the pre-take gate (architecture §6 step 1–4).
    AUTO STOP budgets the take; +10s extends it.
 3. Tag during the take (presets or explicit labels); the take opens with an
    automatic `Start` tag and any tagless verified take gets one synthesized
