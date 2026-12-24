@@ -1,9 +1,9 @@
 # HyperDeck Fleet Controller — Requirements & Plan
 
-**Version:** 0.2 (UI design folded in) · **Date:** 2026-12-08 · **Status:** draft for approval
+**Version:** 0.3 · **Date:** 2026-12-08 · **Status:** approved (direction)
 **Sources:** requirements interview 2026-12-07 (Kevin); UI prototype iterations 2026-12-07/08 (Kevin + agent); `handoff.md`, `testbench.md`, `docs/empirical-findings.md` (verified model §1–§12), `bmd-hyperdeck.md` (protocol reference).
-**Supersedes:** v0.1 (requirements consolidation). The `ds-hyperdeck-plan.md` / `ds-kevin-interview.md` files are from a separate session and are **not** part of this document.
-**Next:** settle the §6.2 open decisions → architecture + implementation plan built on the §4 UI baseline.
+**Supersedes:** v0.1 (requirements consolidation), v0.2 (UI design folded in). The `ds-hyperdeck-plan.md` / `ds-kevin-interview.md` files are from a separate session and are **not** part of this document.
+**Next:** Gate M6 — see `hyperdeck-impl.md` for milestone status and the gate plan.
 
 ---
 

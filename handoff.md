@@ -1,7 +1,7 @@
 # HyperDeck Multi-Deck Control — Project Handoff (v2)
 
 **Written:** 2026-12-06 (evening, America/Los_Angeles) · **Replaces:** the original handoff of the same name (preserved in git history, commit `d60f4fb`)
-**Status:** research + empirical validation complete · **implementation not started** · **For:** a fresh session on a different machine
+**Status:** research + empirical validation complete · implementation M1–M6 task list complete (**Gate M6 pending**; debugging-surface program complete 2026-12-21 — `hyperdeck-impl.md` owns milestone status) · **For:** a fresh session on a different machine
 **Canonical plan:** `hyperdeck-plan.md` (v0.3) is the current plan. Phase 0 (TC chain + selectable master) is **resolved** — chain verified on the bench, master-selection settled; see the plan's §3.2 / §4.
 
 **Update 2026-12-06 (late evening):** the test bench is now **4 units** — see `testbench.md` for the surveyed roster (3 recorders + `.153`, the designated **TC master**; chain liveness *not yet confirmed*). Fleet firmware has been updated to **9.0.2 / protocol 1.19**. **Re-verification on 9.0.2 is done for positioning, recording and the full workflow — all match the 8.5.2 model** (see `docs/empirical-findings.md` §10). Key refinement: the REST keyframe grid is **1 second of footage** (30 fr @30 fps, 60 fr @60 fps), not a fixed 30 frames. Not yet re-tested on 9.0.2: the watchdog default and the chunked-body hang (clients should still disable the watchdog and always send Content-Length). Planning decisions since this handoff: frames internally / timecode at the boundary and across decks; per-deck sync tiers (TC-chained / reference-only / standalone) with an offset-map contingency for non-TC units; capability profiles instead of firmware-version branching.
@@ -41,7 +41,7 @@ The real-world cadence (user's words): the production workflow is roughly **reco
 - Git repo initialized and pushed to GitHub (see §0).
 
 **Not done:**
-- **No controller code exists.** That is the next phase (§6).
+- **No controller code exists.** That is the next phase (§6). — **Superseded 2026-12-23:** the controller is implemented (M1–M6 task list complete; Gate M6 pending — see `hyperdeck-impl.md`).
 - Phase 0 (timecode/reference architecture for the production rack) — **RESOLVED 2026-12-07/08**: TC daisy chain verified, selectable-master settled (`hyperdeck-plan.md` §3.2/§4); genlock/reference chaining still untested.
 - The rest of the fleet is unprobed (models/firmware unknown).
 

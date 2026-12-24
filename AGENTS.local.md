@@ -6,7 +6,7 @@ Loaded immediately after `AGENTS.md`, and never overwritten by `DevTemplate` syn
 
 ## Plan
 
-**Status.** approved (direction); M1–M5 implemented and gate-passed 2026-12-08; **M5.5 (full prototype UI) implemented and gate-passed 2026-12-09** (sim 108/108 + bench read-only probe + render capture; SD telemetry + identify GATED on fw 9.0.2 — findings §17); M6 tasks complete (T6.1–T6.7 closed 2026-12-21); Gate M6 pending — see `hyperdeck-impl.md` for milestone status. Debugging-surface program (24 tasks: observability, dry-runs, reproduction, selftest, manual in `docs/debugging-tools.md`) complete 2026-12-21.
+**Status.** approved (direction); M1–M5 implemented and gate-passed 2026-12-08; **M5.5 (full prototype UI) implemented and gate-passed 2026-12-09** (sim 108/108 + bench read-only probe + render capture; SD telemetry live on fw 9.0.2 — `slot info` verified on all four bench decks, findings §17; identify pin gated — `identify` not in protocol); M6 tasks complete (T6.1–T6.7 closed 2026-12-21); Gate M6 pending — see `hyperdeck-impl.md` for milestone status. Debugging-surface program (24 tasks: observability, dry-runs, reproduction, selftest, manual in `docs/debugging-tools.md`) complete 2026-12-21.
 
 **Authoritative for.** `hyperdeck-plan.md` (requirements R-IDs, decision register D-IDs, experiment register E-IDs) and `hyperdeck-architecture.md` (module layout, state machines, data model, pipelines). Read plan §3 + §6 and architecture §1–§7 before implementing; the rest is background.
 
