@@ -55,6 +55,15 @@ const RECORD_START_MIN_REMAINING_SEC = 120;
  *  `ExFAT`/`HFS` spelling is a different surface; this path speaks
  *  Ethernet.) */
 const FORMAT_FILESYSTEMS = Object.freeze(['exFAT', 'HFS+']);
+/** Fleet TC window tolerance (Kevin 2026-12-24): a deck whose clip start
+ *  deviates from the take's start TC by more than this is OUTSIDE the fleet
+ *  TC operation — excluded loudly (policy b), never clamped into. Inside the
+ *  tolerance, starts are roll jitter and clamp to the fleet window (aligned).
+ *  Evidence for the scale: fan-out probe ≤1 fr; the 2026-12-24 live batch
+ *  1–5 fr typical, worst transient 26 fr (0.43 s) — 2 s is ~5× the worst
+ *  observed jitter and ~1.2% of a typical 00:02:45 clip, so a fleet operation
+ *  never silently skips more than 2 s of head content on the aligned decks. */
+const FLEET_TC_WINDOW_TOLERANCE_SEC = 2;
 /** Fleet configuration profile — the R-46 audit baseline (bench-verified
  *  2026-12-09 on fw 9.0.2). The audit compares against this and nothing
  *  else; writes stay on the R-46 never-do side of the line. */
@@ -683,9 +692,19 @@ export class FleetOrchestrator extends EventEmitter {
     const lo = startFrames;
     const hi = endFrames > 0 ? startFrames + endFrames : Number.POSITIVE_INFINITY;
     const target = Math.min(Math.max(tagFrames - preRollFrames, lo), hi);
+    // Fleet TC window (Kevin 2026-12-24): the target must be a TC valid inside
+    // EVERY included participant's clip. seekFleet clamps it into the window
+    // (single source of truth) and the window's excluded decks — starts
+    // deviating beyond FLEET_TC_WINDOW_TOLERANCE_SEC from the take start — are
+    // named in the load result and never commanded (policy b). An empty window
+    // (included ranges do not overlap) refuses loudly before any seek.
+    const fleetWindow = this._fleetTcWindow(take, this._participants());
+    if (fleetWindow && fleetWindow.lo > fleetWindow.hi) {
+      throw new Error(`tag load: fleet TC window empty — deck clip ranges do not overlap; no TC is valid across all decks (tag ${tag.absTc})`);
+    }
     const targetTc = formatFrames(target, fps);
 
-    const seek = await this.seekFleet({ tc: targetTc, perDeckTimeoutMs });
+    const seek = await this.seekFleet({ tc: targetTc, tcWindow: fleetWindow, skipUids: fleetWindow?.excluded ?? [], perDeckTimeoutMs });
     if (seek.failed.length === seek.results.length) {
       const detail = seek.failed.map((f) => `${this._deckName(f.uniqueId)}: ${f.error ?? f.delta ?? 'miss'}`).join(', ');
       throw new Error(`tag load seek incomplete (${detail})`);
@@ -703,14 +722,15 @@ export class FleetOrchestrator extends EventEmitter {
     this.loaded = {
       tagId,
       takeName: tag.takeId,
-      targetTc,
+      targetTc: seek.targetTc,
       file: tag.takeFile ? `${tag.takeFile}.mp4` : null,
       seeked: true,
+      windowClamped: seek.windowClamped,
       excluded,
     };
     this._setFleetMode('READY');
     this.emit('fleet-event', { type: 'tag-loaded', ...this.loaded, results: seek.results });
-    return { seeked: true, targetTc, loaded: this.loaded, results: seek.results };
+    return { seeked: true, targetTc: seek.targetTc, windowClamped: seek.windowClamped, loaded: this.loaded, results: seek.results };
   }
 
   /** Operator-facing deck name for a uid (falls back to the uid itself). */
@@ -1758,6 +1778,68 @@ export class FleetOrchestrator extends EventEmitter {
   }
 
   /**
+   * Fleet TC window for a take-scoped operation (Kevin 2026-12-24, from
+   * prior-application experience: fleet TC setting only worked when every
+   * deck held a valid TC inside its own clip). The largest common valid TC
+   * range across the participating decks: lo = the LATEST clip-start TC,
+   * hi = the EARLIEST clip-end TC (frames at the take's fps, chain-TC
+   * domain). A target inside this window is valid inside every included
+   * deck's clip, so all included decks receive the same TC and land on the
+   * same content moment — no per-deck clamping divergence.
+   *
+   * Outlier exclusion (Kevin 2026-12-24): a deck whose clip start deviates
+   * from the take's start TC (the anchor) by more than
+   * FLEET_TC_WINDOW_TOLERANCE_SEC is NOT part of this fleet TC operation —
+   * it is listed in `excluded` (name + offset + reason) and left out of
+   * lo/hi. Inside the tolerance, starts are roll jitter and clamp; outside
+   * it, the offset is a different recording moment (late join, anomaly) and
+   * dragging the fleet into the clip would silently skip head content
+   * (Kevin's example: a 32 s-late deck on a 00:02:45 take would skip ~20%
+   * of three decks' clips — exclusion names the deck instead).
+   *
+   * lo > hi means the included decks' ranges do not overlap: no fleet-valid
+   * TC exists and the caller must refuse loudly. Returns null when no deck
+   * carries a usable start TC (nothing to window; callers keep their
+   * un-windowed behavior).
+   * @param {object} take the take record
+   * @param {Array} sessions the participating DeckSessions
+   * @returns {{lo: number, hi: number, fps: number, excluded: Array}|null}
+   */
+  _fleetTcWindow(take, sessions) {
+    const fps = take.decks.find((d) => d.fps)?.fps ?? null;
+    if (!fps) return null;
+    const anchorFrames = tcToFrames(take.startTc, fps);
+    const tolFrames = Math.round(FLEET_TC_WINDOW_TOLERANCE_SEC * fps);
+    let lo = -Infinity;
+    let hi = Infinity;
+    let usable = 0;
+    const excluded = [];
+    for (const session of sessions) {
+      const uid = this._uid(session);
+      const deck = take.decks.find((d) => d.uniqueId === uid);
+      if (!deck) continue;
+      const startFrames = tcToFrames(deck.startTc, fps);
+      if (startFrames === null) continue;
+      if (anchorFrames !== null && Math.abs(startFrames - anchorFrames) > tolFrames) {
+        const offsetSec = Math.abs(startFrames - anchorFrames) / fps;
+        excluded.push({
+          uniqueId: uid,
+          name: this._deckName(uid),
+          reason: `start TC ${deck.startTc} deviates ${offsetSec.toFixed(1)} s from the take start (tolerance ${FLEET_TC_WINDOW_TOLERANCE_SEC} s) — outside the fleet TC window`,
+        });
+        continue;
+      }
+      const frames = deck.frameCount
+        ?? (take.commandedDurationSec ? Math.round(take.commandedDurationSec * fps) : null);
+      lo = Math.max(lo, startFrames);
+      if (frames) hi = Math.min(hi, startFrames + frames);
+      usable += 1;
+    }
+    if (usable === 0) return null;
+    return { lo, hi, fps, excluded };
+  }
+
+  /**
    * Fleet seek to an absolute timecode (the TC master's coordinate). Every
    * participant rebuilds its clip-table map (fresh read), converts TC →
    * timeline, clamps into bounds (D-22), then commands Ethernet `goto` — the
@@ -1765,10 +1847,16 @@ export class FleetOrchestrator extends EventEmitter {
    * readback: the deck, not the arithmetic, is the source of truth. Policy
    * (b): one bad deck never blocks the others.
    *
-   * @param {{tc: string, bounds?: {inFrames: number, outFrames: number}, perDeckTimeoutMs?: number}} opts
+   * @param {{tc: string, bounds?: {inFrames: number, outFrames: number}, tcWindow?: {lo: number, hi: number, fps: number}|null, skipUids?: Array, perDeckTimeoutMs?: number}} opts
    *   bounds clamps the target into the take (D-22: never fall through).
+   *   tcWindow clamps the target into the fleet's largest common valid TC
+   *   range (Kevin 2026-12-24): every deck then receives the same TC that is
+   *   valid inside its own clip — no per-deck clamping divergence. An empty
+   *   window (lo > hi) refuses loudly before any deck command.
+   *   skipUids: window-excluded decks (from _fleetTcWindow.excluded) — they
+   *   receive a result entry naming the reason and are NEVER commanded.
    */
-  async seekFleet({ tc, bounds = null, perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
+  async seekFleet({ tc, bounds = null, tcWindow = null, skipUids = [], perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
     if (!tc) throw new Error('seekFleet requires a target timecode');
     // Finding 8: seeking a busy fleet is refused by name — the UI never
     // offers it, and a goto over a rolling deck moves its chain TC mid-take
@@ -1776,15 +1864,36 @@ export class FleetOrchestrator extends EventEmitter {
     if (this.fleetMode === 'RECORDING' || this.fleetMode === 'PLAYING') {
       throw new Error(`cannot seek while ${this.fleetMode} — fleet is busy`);
     }
+    // Fleet TC window: clamp the target once, fleet-wide, before the fan-out.
+    let effectiveTc = tc;
+    let windowClamped = false;
+    if (tcWindow) {
+      if (tcWindow.lo > tcWindow.hi) {
+        throw new Error(
+          `fleet TC window empty — deck clip ranges do not overlap (lo ${formatFrames(tcWindow.lo, tcWindow.fps)} > hi ${formatFrames(tcWindow.hi, tcWindow.fps)}); no TC is valid across all decks`);
+      }
+      const targetFrames = tcToFrames(tc, tcWindow.fps);
+      if (targetFrames === null) throw new Error(`TC "${tc}" unreadable`);
+      const clamped = Math.min(Math.max(targetFrames, tcWindow.lo), tcWindow.hi);
+      if (clamped !== targetFrames) {
+        effectiveTc = formatFrames(clamped, tcWindow.fps);
+        windowClamped = true;
+      }
+    }
     await this._rejoinAutoFleet('seek'); // R-29: seek-at-TC synchronizes
     const participants = this._participants();
     if (participants.length === 0) throw new Error('no participating decks (all solo?)');
     const settled = await Promise.allSettled(
       participants.map(async (session) => {
         const uid = this._uid(session);
+        const skipped = skipUids.find((s) => s.uniqueId === uid);
+        if (skipped) {
+          // Window-excluded: named, reasoned, never commanded (policy b).
+          return { uniqueId: uid, ok: false, excluded: true, error: skipped.reason };
+        }
         const map = await withTimeout(this._buildMap(session), perDeckTimeoutMs, `map ${uid}`);
-        let target = map.toTimeline(tc);
-        if (target === null) throw new Error(`TC "${tc}" unreadable at ${uid}`);
+        let target = map.toTimeline(effectiveTc);
+        if (target === null) throw new Error(`TC "${effectiveTc}" unreadable at ${uid}`);
         if (bounds) target = map.clamp(target, bounds.inFrames, bounds.outFrames);
         const landed = await withTimeout(session.gotoTimeline(target), perDeckTimeoutMs, `goto ${uid}`);
         const delta = landed.landed === null ? null : landed.landed - landed.commanded;
@@ -1803,8 +1912,8 @@ export class FleetOrchestrator extends EventEmitter {
         ? r.value
         : { uniqueId: this._uid(participants[i]), ok: false, error: r.reason?.message ?? String(r.reason) }
     ));
-    this.emit('fleet-event', { type: 'seek', tc, results });
-    return { results, ok: results.every((r) => r.ok), failed: results.filter((r) => !r.ok) };
+    this.emit('fleet-event', { type: 'seek', tc: effectiveTc, requestedTc: tc, windowClamped, results });
+    return { results, ok: results.every((r) => r.ok), failed: results.filter((r) => !r.ok), targetTc: effectiveTc, requestedTc: tc, windowClamped };
   }
 
   /**
