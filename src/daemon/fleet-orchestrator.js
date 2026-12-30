@@ -499,7 +499,7 @@ export class FleetOrchestrator extends EventEmitter {
     }
   }
 
-  async _captureTag({ presetIndex = null, label = null, takeName = null } = {}) {
+  async _captureTag({ presetIndex = null, label = null, takeName = null, actor = 'daemon' } = {}) {
     if (!this.tagManager) throw new Error('captureTag requires an eventStore+eventId (R-43)');
     let take;
     if (takeName) {
@@ -543,6 +543,11 @@ export class FleetOrchestrator extends EventEmitter {
       takeFile: masterDeck?.commandedClip ?? null,
       fps,
     });
+    // R-51: a capture is a decision — the export must see it, not just the
+    // WS broadcast. Duplicates are not decisions (nothing was recorded).
+    if (!result.duplicate) {
+      await this._auditDecision('tag-captured', { takeName: take.takeName, tag: result.tag }, actor);
+    }
     this.emit('fleet-event', { type: result.duplicate ? 'tag-duplicate' : 'tag-captured', tag: result.tag });
     return result;
   }
@@ -1641,7 +1646,7 @@ export class FleetOrchestrator extends EventEmitter {
    * clearing persisted tags — destructive data is not automated.
    * @param {{confirm?: string, filesystem?: string, volume?: string}} opts
    */
-  async maintenanceFormat({ confirm, filesystem = 'exFAT', volume = 'HYPERDECK' } = {}) {
+  async maintenanceFormat({ confirm, filesystem = 'exFAT', volume = 'HYPERDECK', actor = 'daemon' } = {}) {
     if (confirm !== 'FORMAT') {
       throw new Error('maintenanceFormat requires confirm: "FORMAT" (typed confirmation, R-55)');
     }
@@ -1696,7 +1701,7 @@ export class FleetOrchestrator extends EventEmitter {
       }
       results.push(entry);
     }
-    await this._auditDecision('fleet-format', { results, filesystem, volume });
+    await this._auditDecision('fleet-format', { results, filesystem, volume }, actor);
     this.emit('fleet-event', { type: 'fleet-format', results });
     return { ok: results.every((r) => r.confirmed), results };
   }

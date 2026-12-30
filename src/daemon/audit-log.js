@@ -11,11 +11,14 @@
 export const AUDIT_TYPES = Object.freeze([
   'gate-verdict',
   'tag-error',
+  'tag-captured',
   'load-refusal',
   'take-adopted',
   'orphan-recording',
+  'take-aborted',
   'still-recording',
   'stop-failure-alarm',
+  'fleet-format',
   'preview-restored',
   'playback-ended',
 ]);
@@ -46,8 +49,15 @@ function resultOf(type, p) {
     case 'gate-verdict': return p.verdict ?? null;
     case 'load-refusal': return `refused: ${p.reason ?? 'unknown'}`;
     case 'tag-error': return `error: ${p.error ?? 'unknown'}`;
+    case 'tag-captured': return p.tag ? `tagged ${p.tag.label ?? 'unnamed'} @ ${p.tag.absTc ?? '?'}` : 'captured';
+    case 'take-aborted': return `aborted: ${p.reason ?? 'unknown'}`;
     case 'still-recording': return `flagged ${(p.uniqueIds ?? []).length} deck(s)`;
     case 'stop-failure-alarm': return `alarm after ${p.attempts ?? '?'} attempts`;
+    case 'fleet-format': {
+      const results = Array.isArray(p.results) ? p.results : [];
+      const confirmed = results.filter((r) => r.confirmed).length;
+      return `formatted ${confirmed}/${results.length} deck(s)`;
+    }
     case 'take-adopted': return 'adopted';
     case 'orphan-recording': return 'orphaned';
     case 'preview-restored': return 'restored';
