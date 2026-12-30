@@ -188,14 +188,16 @@ export class TagManager extends EventEmitter {
 
   /**
    * Tags, deterministic order: takeId asc, then offsetFrames asc (nulls last,
-   * tie-break absTc). `match` filters by matchId; deleted tags are excluded
-   * unless `includeDeleted`.
+   * tie-break absTc). `match` filters by matchId; `takeId` filters by take
+   * (the selector's per-take view); deleted tags are excluded unless
+   * `includeDeleted`.
    */
-  list({ match = null, includeDeleted = false } = {}) {
+  list({ match = null, takeId = null, includeDeleted = false } = {}) {
     const out = [];
     for (const t of this.tags.values()) {
       if (t.deleted && !includeDeleted) continue;
       if (match !== null && String(t.matchId) !== String(match)) continue;
+      if (takeId !== null && t.takeId !== takeId) continue;
       out.push(t);
     }
     out.sort((a, b) => {

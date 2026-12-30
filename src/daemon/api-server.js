@@ -496,8 +496,18 @@ export function createApiServer({ orchestrator, uiDir, sharedDir = null, setting
       }
       if (pathname === '/api/tags') {
         const qs = new URL(req.url, `http://${req.headers.host || 'localhost'}`).searchParams;
+        // Param discipline (review 2026-12-29 finding 5): an unknown query
+        // param is refused by name — a caller asking for a filtered view
+        // never gets the unfiltered list with no signal.
+        const unknown = [...qs.keys()].filter((k) => k !== 'match' && k !== 'take');
+        if (unknown.length > 0) {
+          throw new Error(`unknown query param${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${k}"`).join(', ')} (known: match, take)`);
+        }
         const match = qs.get('match');
-        return sendJson(res, 200, orchestrator.tagManager ? orchestrator.tagManager.list({ match: match || null }) : []);
+        const take = qs.get('take');
+        return sendJson(res, 200, orchestrator.tagManager
+          ? orchestrator.tagManager.list({ match: match || null, takeId: take || null })
+          : []);
       }
       // Debugging surface: the clip-selector tree exactly as the UI renders
       // it — same shared selector-model the UI imports, so an external

@@ -101,6 +101,16 @@ test('tag API round-trip: capture, scope, edit, delete+undo, export, WS push', a
   tags = await (await fetch(`${base}/api/tags?match=2`)).json();
   assert.equal(tags.length, 0);
 
+  // Param discipline + take filter (review 2026-12-29 finding 5): an unknown
+  // query param is refused by name; `take=` filters to one take's tags.
+  const badParam = await fetch(`${base}/api/tags?takeName=x`);
+  assert.equal(badParam.status, 400);
+  assert.match((await badParam.json()).error, /unknown query param "takeName"/);
+  tags = await (await fetch(`${base}/api/tags?take=${encodeURIComponent(take.takeName)}`)).json();
+  assert.equal(tags.length, 2, 'the take filter returns exactly that take\'s tags');
+  tags = await (await fetch(`${base}/api/tags?take=no_such_take`)).json();
+  assert.equal(tags.length, 0);
+
   // Label edit: happy path, cap enforcement, missing field.
   const full = await (await fetch(`${base}/api/tags`)).json();
   const editId = full.find((x) => x.label === 'crazy').id;
