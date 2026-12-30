@@ -11,10 +11,9 @@
 //    field rounds 9/11, 2026-12-09). The identify pin remains gated: fw 9.0.2
 //    rejects `identify: enable|disable`.
 //    (bench 2026-12-09: `disk info`/`identify: enable` → 100 syntax error).
-//  - Shuttle: live drag scrub (R-10) — throttled absolute-TC seeks while
-//    dragging (one in flight, latest pointer position wins), final
-//    frame-exact seek on release. Jog: commits on release/settle via the
-//    verified relative jog primitive.
+//  - Shuttle + jog: live scrubs (R-10) — throttled absolute-TC seeks while
+//    the gesture is active (one in flight, latest position/offset wins),
+//    final frame-exact seek on release/settle.
 //  - Per-deck Menu/Set: Menu opens the device-config popup (settings write,
 //    restart-required); Set is TBD (§6.2) and renders disabled.
 import {
@@ -412,21 +411,51 @@ function fleetShuttleCommit(pct) {
     .finally(() => { shuttleInFlight -= 1; refreshSoon(); });
 }
 
-function fleetJogCommit(offsetFrames) {
+// Fleet jog: live frame scrub — same tick discipline as the shuttle (R-10).
+// The jog accumulates frame deltas from the wheel/drag; while the gesture is
+// active a throttled absolute seek fires from the master's live TC + the
+// accumulated offset (one in flight, latest offset wins), so the decks move
+// frame-by-frame with the operator instead of only on settle. Release fires
+// the final frame-exact seek at the accumulated offset.
+let jogTimer = null;
+let jogPendingOff = null;
+let jogInFlight = 0;
+
+function jogTargetTc(offsetFrames) {
   const s = cachedState;
   const fps = masterFps();
   const masterUid = s?.tcMasterDeckId;
   const masterDeck = (s?.decks || []).find((d) => d.uniqueId === masterUid);
   const monitorMaster = (s?.tc?.decks || []).find((e) => e.uniqueId === masterUid);
   const tc = monitorMaster?.tc || masterDeck?.timecode;
-  if (!tc || !fps) { toast('Fleet jog needs the TC master live TC + fps', true); return; }
+  if (!tc || !fps) return null;
   const base = tcToFrames(tc, fps);
-  if (base === null) { toast(`Fleet jog: master TC unreadable (${tc})`, true); return; }
-  const target = formatFrames(base + offsetFrames, fps);
+  if (base === null) return null;
+  return formatFrames(base + offsetFrames, fps);
+}
+
+function jogSendSeek(offsetFrames) {
+  const target = jogTargetTc(offsetFrames);
+  if (!target) return; // unready master TC: the release path toasts once
+  jogInFlight += 1;
   postJson('/api/fleet/seek', { tc: target })
     .then((r) => { if (!r.ok) toast(`jog: ${r.failed.length} deck(s) missed`, true); })
-    .catch((e) => toast(e.message, true));
-  refreshSoon();
+    .catch((e) => toast(e.message, true))
+    .finally(() => { jogInFlight -= 1; refreshSoon(); });
+}
+
+function fleetJogCommit(offsetFrames) {
+  // Release: final frame-exact seek at the accumulated offset.
+  const target = jogTargetTc(offsetFrames);
+  if (!target) {
+    toast('Fleet jog needs the TC master live TC + fps', true);
+    return;
+  }
+  jogInFlight += 1;
+  postJson('/api/fleet/seek', { tc: target })
+    .then((r) => { if (!r.ok) toast(`jog: ${r.failed.length} deck(s) missed`, true); })
+    .catch((e) => toast(e.message, true))
+    .finally(() => { jogInFlight -= 1; refreshSoon(); });
 }
 
 // Shuttle position readout (field round 4, 2026-12-09: Kevin expected the
@@ -530,6 +559,9 @@ let fleetShuttleDragging = false;
   const commit = () => {
     clearTimeout(commitTimer);
     commitTimer = null;
+    clearTimeout(jogTimer);
+    jogTimer = null;
+    jogPendingOff = null;
     if (off !== 0) {
       const n = off;
       off = 0;
@@ -548,6 +580,7 @@ let fleetShuttleDragging = false;
     recenter(90);
     clearTimeout(commitTimer);
     commitTimer = setTimeout(commit, 300); // wheel settles → commit
+    jogScheduleTick(); // live: decks move frame-by-frame while scrolling
   }, { passive: false });
   track.addEventListener('pointerdown', (e) => {
     if (els.cellJog.classList.contains('disabled')) return;
@@ -560,6 +593,7 @@ let fleetShuttleDragging = false;
       upd();
       const r = track.getBoundingClientRect();
       handle.style.left = Math.max(3, Math.min(97, ((ev.clientX - r.left) / r.width) * 100)) + '%';
+      jogScheduleTick(); // live: decks move frame-by-frame while dragging
     };
     const up = () => {
       window.removeEventListener('pointermove', move);
@@ -571,6 +605,22 @@ let fleetShuttleDragging = false;
     window.addEventListener('pointerup', up);
   });
 })();
+
+// Live jog tick: while a wheel/drag gesture is active, fire a throttled
+// absolute seek from the master's live TC + the accumulated offset (same
+// discipline as the shuttle — one in flight, latest offset wins). Called
+// from both the wheel and drag paths; the settle/release commit fires the
+// final frame-exact seek at the accumulated offset.
+function jogScheduleTick() {
+  jogPendingOff = off;
+  if (jogTimer || jogInFlight > 0) return;
+  jogTimer = setTimeout(() => {
+    jogTimer = null;
+    const p = jogPendingOff;
+    jogPendingOff = null;
+    if (p !== null && p !== 0) jogSendSeek(p);
+  }, SHUTTLE_TICK_MS);
+}
 
 // ---- Clip selector (T5.5.3) ----
 
@@ -1157,19 +1207,51 @@ function wireDeckCard(card, deck) {
     window.addEventListener('pointerup', up);
   });
 
-  // Jog: self-centering drag + asymmetric wheel (up +1 fr, down −60 fr);
-  // commits on release/settle via the verified relative jog primitive.
+  // Jog: self-centering drag + asymmetric wheel (up +1 fr, down −60 fr),
+  // live frame scrub (R-10, same tick discipline as the shuttle) — while the
+  // gesture is active a throttled per-deck seek fires from the deck's live TC
+  // + accumulated offset (one in flight, latest offset wins); release fires
+  // the final frame-exact seek at the accumulated offset.
   let off = 0;
   let commitTimer = null;
+  let deckJogTimer = null;
+  let deckJogPending = null;
+  let deckJogInFlight = 0;
   const updJog = () => { card.jogVal.textContent = formatJogFrames(off); };
   const recenter = (d) => {
     const handle = card.jogTrack.querySelector('.handle');
     clearTimeout(handle._rc);
     handle._rc = setTimeout(() => { handle.classList.add('centering'); handle.style.left = '50%'; }, d || 0);
   };
+  const deckJogSeek = async (n) => {
+    const live = cachedState?.decks.find((d) => deckKey(d) === key);
+    const fps = live ? masterFpsForDeck(live) : null;
+    const base = live ? tcToFrames(live.timecode, fps) : null;
+    if (!live?.uniqueId || base === null) return false;
+    deckJogInFlight += 1;
+    try {
+      const rel = formatFrames(Math.abs(n), fps);
+      await deckControl(live.uniqueId, { action: 'jog', tc: `${n >= 0 ? '+' : '-'}${rel}` });
+    } catch (e) { toast(`${key}: ${e.message}`, true); }
+    finally { deckJogInFlight -= 1; refreshSoon(); }
+    return true;
+  };
+  const deckJogScheduleTick = () => {
+    deckJogPending = off;
+    if (deckJogTimer || deckJogInFlight > 0) return;
+    deckJogTimer = setTimeout(() => {
+      deckJogTimer = null;
+      const p = deckJogPending;
+      deckJogPending = null;
+      if (p !== null && p !== 0) deckJogSeek(p);
+    }, SHUTTLE_TICK_MS);
+  };
   const commitJog = async () => {
     clearTimeout(commitTimer);
     commitTimer = null;
+    clearTimeout(deckJogTimer);
+    deckJogTimer = null;
+    deckJogPending = null;
     if (off === 0) return;
     const n = off;
     off = 0;
@@ -1196,6 +1278,7 @@ function wireDeckCard(card, deck) {
     recenter(90);
     clearTimeout(commitTimer);
     commitTimer = setTimeout(commitJog, 300);
+    deckJogScheduleTick(); // live: deck moves frame-by-frame while scrolling
   }, { passive: false });
   card.jogTrack.addEventListener('pointerdown', (e) => {
     if (card.controls.classList.contains('disabled')) return;
@@ -1209,6 +1292,7 @@ function wireDeckCard(card, deck) {
       updJog();
       const r = card.jogTrack.getBoundingClientRect();
       handle.style.left = Math.max(3, Math.min(97, ((ev.clientX - r.left) / r.width) * 100)) + '%';
+      deckJogScheduleTick(); // live: deck moves frame-by-frame while dragging
     };
     const up = () => {
       window.removeEventListener('pointermove', move);
