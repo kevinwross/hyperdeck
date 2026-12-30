@@ -323,7 +323,13 @@ export class TcMonitor extends EventEmitter {
     return limit > 0 ? out.slice(-limit) : out;
   }
 
-  /** Immutable snapshot for the API/UI health indicator (R-45 feeds). */
+  /**
+   * Immutable snapshot for the API/UI health indicator (R-45 feeds).
+   * `_`-prefixed internals (the drift `_wallSamples` ring) stay private:
+   * the snapshot is the API/WS surface, and pushing ~100 raw samples per
+   * deck at the 500 ms cadence is tens of KB no client consumes (review
+   * 2026-12-29 finding 3). `driftPpm` is the derived answer clients need.
+   */
   snapshot() {
     return {
       intervalMs: this.intervalMs,
@@ -332,13 +338,17 @@ export class TcMonitor extends EventEmitter {
       lastSpreadSec: this.lastSpreadSec,
       decks: this.sessions.map((s) => {
         const e = this._state.get(s);
-        return e
-          ? {
-              ...e,
-              lastSampleAgeMs: e.lastSampleAt !== null ? Date.now() - e.lastSampleAt : null,
-              driftPpm: e.driftPpm ?? null,
-            }
-          : { uniqueId: s.state.uniqueId ?? s.uniqueId, health: HEALTH.UNKNOWN, tc: null, seconds: null, fps: null, lastSampleAt: null, judgedAt: null, lastSampleAgeMs: null, driftPpm: null };
+        if (!e) {
+          return { uniqueId: s.state.uniqueId ?? s.uniqueId, health: HEALTH.UNKNOWN, tc: null, seconds: null, fps: null, lastSampleAt: null, judgedAt: null, lastSampleAgeMs: null, driftPpm: null };
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(e)) {
+          if (k.startsWith('_')) continue;
+          out[k] = v;
+        }
+        out.lastSampleAgeMs = e.lastSampleAt !== null ? Date.now() - e.lastSampleAt : null;
+        out.driftPpm = e.driftPpm ?? null;
+        return out;
       }),
     };
   }

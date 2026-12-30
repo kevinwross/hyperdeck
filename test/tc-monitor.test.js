@@ -170,3 +170,15 @@ test('monitor reports sample age and clock drift per deck (task-23)', async (t) 
   assert.ok(Math.abs(healthy.driftPpm) < 20000, 'the other deck stays healthy');
   fleet.decks[0].unfreezeTimecode();
 });
+
+test('the snapshot carries no _-prefixed internals (review 2026-12-29 finding 3)', async (t) => {
+  const { monitor } = await bootMonitor(t, 2, 100);
+  // The drift ring populates after the first samples; the snapshot must
+  // never expose it — the API/WS surface carries derived fields only.
+  await waitFor(() => monitor.snapshot().decks.every((d) => d.driftPpm !== null), { timeout: 10000 });
+  for (const d of monitor.snapshot().decks) {
+    for (const key of Object.keys(d)) {
+      assert.ok(!key.startsWith('_'), `snapshot deck entry leaks private field ${key}`);
+    }
+  }
+});
