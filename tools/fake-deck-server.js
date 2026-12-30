@@ -505,7 +505,10 @@ class FakeDeck {
       return sendJson(200, { inputVideoFormat: { name: this.videoFormat } });
     }
     if (p === `${REST_BASE}/transports/0/record` && req.method === 'GET') {
-      return sendJson(200, { recording: this.recording, clipName: this.clipName });
+      // Real fw 9.0.2 answers {recording} only — no clip name (findings §20).
+      // The fake must not fabricate a field the real deck lacks, or adoption
+      // tests pass against a contract the hardware never provides.
+      return sendJson(200, { recording: this.recording });
     }
     if (p === `${REST_BASE}/transports/0/record` && req.method === 'POST') {
       let body = '';

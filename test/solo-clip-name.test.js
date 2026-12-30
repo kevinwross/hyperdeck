@@ -43,9 +43,11 @@ test('a hostile solo clipName is collapsed like the fleet path before it reaches
   assert.equal(rec.result.rolled, true);
 
   // The deck itself was commanded the sanitized name, not the raw input.
+  // (The record endpoint answers {recording} only on real firmware — the
+  // commanded name is proven by the clip table below, findings §20.)
   const session = orch.sessions.get(uids[0]);
   const live = await session.getRecord();
-  assert.equal(live.clipName, 'bad_.._name_x');
+  assert.equal(live.recording, true);
 
   // End to end: the clip the deck files carries only the sanitized name.
   await orch.deckControl(uids[0], 'stop');

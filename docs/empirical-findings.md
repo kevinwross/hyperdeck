@@ -463,6 +463,28 @@ operator's machine). Power-up NTP sync is untested — it needs a deck reboot wi
 The fallback stands: a LAN NTP server on the controller host keeps internal-clock
 decks (R-53) synced without internet.
 
+## 20. The record endpoint carries no clip name (review 2026-12-29, finding 1) — 2026-12-29
+
+Live probe on all four bench decks (fw 9.0.2): `GET /control/api/v1/transports/0/record`
+answers `{"recording":true}` — **no clip name field**. Any code that reads a recording
+clip name from this endpoint (startup adoption's name matching) never matches on real
+hardware: a daemon restarted during a take classifies every rolling deck as an orphan
+with empty clip names. Proven live: daemon killed mid-recording, restarted, the
+`orphan-recording` event carried `clipNames=,,,` and the in-flight take was never
+adopted.
+
+The fake deck had been fabricating `clipName` on this endpoint, which is why the T6.1
+adoption test passed while the real path was broken. The fake now answers
+`{recording}` only (the honest contract), and adoption gained an event-log-inference
+fallback: nameless decks + exactly one in-flight take + every recording deck a
+participant → adopt that take; two or more candidates never adopt (the operator
+resolves via fleet STOP, and the orphan event names the decks).
+
+Also observed during the same campaign: the deck appends `_{mac4}` to solo record
+names on disk (`review-solo-test` files as `review-solo-test_CC1B.mp4`), and a
+stop issued ~1 s after a roll confirm finalizes a ~0.3 s clip — the ack ≠ rolling
+discipline of §15 applies to every roll, not only post-take rolls.
+
 ## Repro
 
 ```

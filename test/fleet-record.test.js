@@ -580,6 +580,80 @@ test('startup recovery adopts an in-progress recording and finishes it (T6.1)', 
   await b.stop();
 });
 
+test('adoption infers the single in-flight take when decks report no clip name (review 2026-12-29 finding 1)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-adopt-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const fleet = await startFakeFleet({ decks: 2 });
+  t.after(() => fleet.stop());
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+
+  const a = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'adopt1', monitorIntervalMs: 200 });
+  await a.start();
+  await waitFor(() => a.monitor.isFresh(2000));
+  const rec = await a.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  assert.equal(rec.ok, true);
+  await a.stop();
+
+  // Restart: the honest fake answers {recording} only — adoption must infer
+  // the take from the event log (exactly one in-flight candidate, every
+  // recording deck a participant), never from a clip name.
+  const b = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'adopt1', monitorIntervalMs: 200 });
+  b.takeManager.loadFromEvents(await eventStore.readAll('adopt1'));
+  await b.start();
+  const take = b.takeManager.takes.get(rec.take.takeName);
+  assert.ok(take.adoptedAt, 'the take is adopted by inference');
+  assert.equal(b.fleetMode, 'RECORDING');
+  const adopted = (await eventStore.readAll('adopt1')).find((e) => e.type === 'take-adopted');
+  assert.equal(adopted.payload.via, 'event-log-inference', 'the audit record names the inference path');
+  assert.equal(adopted.payload.decks.length, 2, 'both recording decks are adopted');
+  await b.stopAll({ verifyDelayMs: 50 });
+  await b.stop();
+});
+
+test('adoption refuses to guess with two in-flight takes and nameless decks', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'hyperdeck-adopt2-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore({ dir: path.join(dir, 'events') });
+  const fleet = await startFakeFleet({ decks: 2 });
+  t.after(() => fleet.stop());
+  const roster = fleet.decks.map((d) => ({
+    uniqueId: d.uniqueId, name: d.name, host: '127.0.0.1', ethPort: d.ethPort, restPort: d.restPort,
+  }));
+
+  const a = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'adopt2', monitorIntervalMs: 200 });
+  await a.start();
+  await waitFor(() => a.monitor.isFresh(2000));
+  // Two takes rolled and left in flight: the replayed log then carries two
+  // RECORDING candidates for the decks' nameless record state.
+  await a.recordAll({ event: 'ev', round: 'r', match: 1, take: 1 });
+  // The decks keep rolling take 1's clips; create take 2 as a second
+  // participant-identical candidate without a second roll (the decks are
+  // busy, but the log is what adoption reads).
+  await a.takeManager.createTake({
+    event: 'ev', round: 'r', match: 1, take: 2,
+    participants: [...a.sessions.values()].map((s) => ({ uniqueId: a._uid(s), name: s.state.name })),
+  });
+  await a.stop();
+
+  const b = new FleetOrchestrator({ roster, mode: 'simulate', eventStore, eventId: 'adopt2', monitorIntervalMs: 200 });
+  b.takeManager.loadFromEvents(await eventStore.readAll('adopt2'));
+  const broadcasts = [];
+  b.on('fleet-event', (e) => broadcasts.push(e));
+  await b.start();
+  // Nameless decks + two candidates: nothing is adopted, every recording deck
+  // is surfaced as an orphan, and the fleet does NOT claim RECORDING.
+  assert.equal(b.fleetMode, 'IDLE', 'an ambiguous adoption never claims the fleet is recording');
+  const orphans = broadcasts.find((e) => e.type === 'orphan-recording');
+  assert.ok(orphans, 'the recording decks are surfaced as orphans');
+  assert.equal(orphans.decks.length, 2);
+  const adoptedEvents = (await eventStore.readAll('adopt2')).filter((e) => e.type === 'take-adopted');
+  assert.equal(adoptedEvents.length, 0, 'nothing is adopted by guesswork');
+  await b.stop();
+});
+
 test('low-space alert edge-triggers per deck+disk and clears (T6.4 partial)', async (t) => {
   const { orch, uids } = await bootOrchestrator(t, { decks: 2 });
   const events = [];

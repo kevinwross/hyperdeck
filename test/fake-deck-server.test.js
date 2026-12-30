@@ -73,7 +73,9 @@ test('fake fleet: REST record/stop/clips round-trip and advancing timecode', asy
   assert.equal(res.status, 204);
   let rec = await (await fetch(`${base}/transports/0/record`)).json();
   assert.equal(rec.recording, true);
-  assert.equal(rec.clipName, 'unittest');
+  // Real fw 9.0.2 answers {recording} only — the fake must not fabricate a
+  // clip name (findings §20): adoption runs on the real contract.
+  assert.equal(rec.clipName, undefined);
 
   res = await fetch(`${base}/transports/0/stop`, { method: 'POST' });
   assert.equal(res.status, 204);
