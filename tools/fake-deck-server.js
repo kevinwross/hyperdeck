@@ -26,6 +26,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { attachWebSocketServer } from '../src/shared/ws-server.js';
 import { formatFrames, tcToFrames } from '../src/shared/tc.js';
+import { mac4FromUniqueId } from '../src/shared/naming.js';
 
 const FPS = 60;
 const VIDEO_FORMAT = '1920x1080p60';
@@ -251,8 +252,14 @@ class FakeDeck {
     if (!this.recording) return;
     const frames = Math.max(1, this.nowFrames() - this.recordStartFrames);
     this.clipSeq += 1;
+    // Real decks append `_{mac4}` to every clip name on disk (bench
+    // 2026-12-29: `review-solo-test` files as `review-solo-test_CC1B.mp4`).
+    // The fake must reproduce that naming or tests pass against a contract
+    // the hardware never provides.
+    const mac4 = mac4FromUniqueId(this.uniqueId);
+    const base = this.clipName ? (mac4 ? `${this.clipName}_${mac4}` : this.clipName) : null;
     this.clips.push({
-      filePath: this.clipName ? `${this.clipName}.mp4` : `B${String(this.clipSeq).padStart(4, '0')}Clip.mp4`,
+      filePath: base ? `${base}.mp4` : `B${String(this.clipSeq).padStart(4, '0')}Clip.mp4`,
       clipUniqueId: this.clipSeq, // monotonic per deck, as on real hardware
       startTimecode: formatFrames(this.recordStartFrames, FPS),
       durationTimecode: formatFrames(frames, FPS),

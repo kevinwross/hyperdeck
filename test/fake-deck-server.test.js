@@ -84,7 +84,9 @@ test('fake fleet: REST record/stop/clips round-trip and advancing timecode', asy
 
   const clips = await (await fetch(`${base}/clips`)).json();
   assert.equal(clips.clips.length, 1);
-  assert.equal(clips.clips[0].filePath, 'unittest.mp4');
+  // Real decks append `_{mac4}` to every clip name on disk (findings §20);
+  // the fake reproduces that naming.
+  assert.equal(clips.clips[0].filePath, 'unittest_0000.mp4');
   assert.match(clips.clips[0].startTimecode, /^\d{2}:\d{2}:\d{2}:\d{2}$/);
   assert.ok(clips.clips[0].frameCount >= 1);
 });

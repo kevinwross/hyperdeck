@@ -481,9 +481,12 @@ participant → adopt that take; two or more candidates never adopt (the operato
 resolves via fleet STOP, and the orphan event names the decks).
 
 Also observed during the same campaign: the deck appends `_{mac4}` to solo record
-names on disk (`review-solo-test` files as `review-solo-test_CC1B.mp4`), and a
-stop issued ~1 s after a roll confirm finalizes a ~0.3 s clip — the ack ≠ rolling
-discipline of §15 applies to every roll, not only post-take rolls.
+names on disk (`review-solo-test` files as `review-solo-test_CC1B.mp4`) — the
+record endpoint names nothing while recording and the clip publishes at
+finalize, so the on-disk name is only readable from the clip table after stop
+(the fake deck now reproduces the suffix too), and a stop issued ~1 s after a
+roll confirm finalizes a ~0.3 s clip — the ack ≠ rolling discipline of §15
+applies to every roll, not only post-take rolls.
 
 ## Repro
 

@@ -144,7 +144,9 @@ test('session record/stop verify against the readback state, not the ack', async
 
   const clips = await session.getClips();
   assert.equal(clips.length, 1);
-  assert.equal(clips[0].filePath, 'session-test.mp4');
+  // Real decks append `_{mac4}` to every clip name on disk (findings §20);
+  // the fake reproduces that naming (fakeUniqueId(0) → mac4 "0000").
+  assert.equal(clips[0].filePath, 'session-test_0000.mp4');
 });
 
 test('session survives a socket drop: reconnect → resync with fresh state', async (t) => {

@@ -49,10 +49,14 @@ test('a hostile solo clipName is collapsed like the fleet path before it reaches
   const live = await session.getRecord();
   assert.equal(live.recording, true);
 
-  // End to end: the clip the deck files carries only the sanitized name.
+  // End to end: the clip the deck files carries only the sanitized name —
+  // with the deck's own `_{mac4}` suffix (real naming, findings §20). The
+  // solo record result reports the commanded name; the on-disk truth is the
+  // clip table after finalize (the record endpoint names nothing on real
+  // firmware, findings §20).
   await orch.deckControl(uids[0], 'stop');
   const clips = await session.getClips();
-  assert.ok(clips.some((c) => c.filePath === 'bad_.._name_x.mp4'), 'the deck file naming carries the sanitized name');
+  assert.ok(clips.some((c) => c.filePath === 'bad_.._name_x_0000.mp4'), 'the deck file naming carries the sanitized name + mac4');
 });
 
 test('an empty clipName is still refused (the existing guard survives sanitization)', async (t) => {
