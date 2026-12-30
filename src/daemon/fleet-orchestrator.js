@@ -970,9 +970,11 @@ export class FleetOrchestrator extends EventEmitter {
         return { uniqueId: uid, action, result: await session.jogTimecode(opts.tc) };
       }
       case 'seek': {
-        // TC-addressed scrub commit (M5.5 shuttle, commit-on-release): the
-        // deck's clip table converts TC → timeline, Ethernet `goto` moves it
-        // (the only frame-exact plane), readback verifies the landing.
+        // TC-addressed scrub commit (M5.5 shuttle): the deck's clip table
+        // converts TC → timeline, Ethernet `goto` moves it (the only
+        // frame-exact plane), readback verifies the landing. The UI drives
+        // this as a live drag scrub (R-10): throttled absolute-TC seeks
+        // while dragging, final frame-exact seek on release.
         if (typeof opts.tc !== 'string' || !opts.tc) throw new Error('seek requires tc (string HH:MM:SS:FF)');
         const map = await this._buildMap(session);
         const target = map.toTimeline(opts.tc);

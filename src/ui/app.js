@@ -11,9 +11,10 @@
 //    field rounds 9/11, 2026-12-09). The identify pin remains gated: fw 9.0.2
 //    rejects `identify: enable|disable`.
 //    (bench 2026-12-09: `disk info`/`identify: enable` → 100 syntax error).
-//  - Shuttle/jog commit on release via the frame-exact goto/jog primitives
-//    (documented deviation from the prototype's live drag; E-10 open, the
-//    deck servers are single-threaded).
+//  - Shuttle: live drag scrub (R-10) — throttled absolute-TC seeks while
+//    dragging (one in flight, latest pointer position wins), final
+//    frame-exact seek on release. Jog: commits on release/settle via the
+//    verified relative jog primitive.
 //  - Per-deck Menu/Set: Menu opens the device-config popup (settings write,
 //    restart-required); Set is TBD (§6.2) and renders disabled.
 import {
@@ -74,6 +75,7 @@ let refreshTimer = null;
 let undoTimer = null;
 let toastTimer = null;
 const cardEls = new Map();   // uniqueId → {root, ...refs} deck-card DOM cache
+let shuttleInFlight = 0;     // fleet shuttle: seeks outstanding (drag tail guard)
 
 // --- transport helpers ---
 async function getJson(p) {
@@ -360,24 +362,54 @@ for (const b of document.querySelectorAll('#fcSpeeds .spd')) {
   });
 }
 
-// ---- Fleet shuttle + jog (commit-on-release; verified goto primitive) ----
+// ---- Fleet shuttle + jog (live drag scrub; verified goto primitive) ----
 
-function fleetShuttleCommit(pct) {
+// Fleet shuttle: live drag scrub (R-10 — deck positions update while the
+// operator drags, ~10 Hz, so the switcher view stays coherent per R-16).
+// The drag fires throttled `/api/fleet/seek` posts (one in flight at a
+// time); release fires a final seek at the exact pointer position and waits
+// for the drag tail to settle before re-enabling. Seeks are absolute TC
+// targets, so a skipped or superseded tick is harmless — the next tick
+// carries the pointer's true position. The final seek is frame-exact.
+const SHUTTLE_TICK_MS = 100; // R-10 tick-rate guess (E-10); settings shuttleTickMs
+let shuttleTimer = null;
+let shuttlePendingPct = null;
+
+function shuttleTargetTc(pct) {
   const t = currentTake();
   const fps = masterFps();
-  if (!t?.startTc || !t.durationFrames) {
+  if (!t?.startTc || !t.durationFrames) return null;
+  const frames = shuttlePctToFrames(pct, t.durationFrames);
+  if (frames === null || !fps) return null;
+  const startFrames = tcToFrames(t.startTc, fps);
+  if (startFrames === null) return null;
+  return { tc: formatFrames(startFrames + frames, fps), takeName: t.takeName };
+}
+
+function shuttleSendSeek(pct) {
+  const target = shuttleTargetTc(pct);
+  if (!target) return; // unready take: the release path toasts once
+  shuttleInFlight += 1;
+  postJson('/api/fleet/seek', { tc: target.tc })
+    .then((r) => { if (!r.ok) toast(`shuttle: ${r.failed.length} deck(s) missed (${r.failed.map((f) => f.error ?? f.delta).join(', ')})`, true); })
+    .catch((e) => toast(e.message, true))
+    .finally(() => { shuttleInFlight -= 1; refreshSoon(); });
+}
+
+function fleetShuttleCommit(pct) {
+  // Release: fire the final seek at the exact pointer position, then wait
+  // out the drag tail (any in-flight tick) so the last commanded position
+  // is the pointer's, never a stale tick's.
+  const target = shuttleTargetTc(pct);
+  if (!target) {
     toast('Fleet shuttle needs a verified current take (start TC + duration)', true);
     return;
   }
-  const frames = shuttlePctToFrames(pct, t.durationFrames);
-  if (frames === null || !fps) { toast('Fleet shuttle: TC math unavailable (no fps sample)', true); return; }
-  const startFrames = tcToFrames(t.startTc, fps);
-  if (startFrames === null) { toast(`Fleet shuttle: ${t.takeName} start TC unreadable (${t.startTc})`, true); return; }
-  const tc = formatFrames(startFrames + frames, fps);
-  postJson('/api/fleet/seek', { tc })
+  shuttleInFlight += 1;
+  postJson('/api/fleet/seek', { tc: target.tc })
     .then((r) => { if (!r.ok) toast(`shuttle: ${r.failed.length} deck(s) missed (${r.failed.map((f) => f.error ?? f.delta).join(', ')})`, true); })
-    .catch((e) => toast(e.message, true));
-  refreshSoon();
+    .catch((e) => toast(e.message, true))
+    .finally(() => { shuttleInFlight -= 1; refreshSoon(); });
 }
 
 function fleetJogCommit(offsetFrames) {
@@ -400,7 +432,8 @@ function fleetJogCommit(offsetFrames) {
 // Shuttle position readout (field round 4, 2026-12-09: Kevin expected the
 // fleet shuttle to sit at the loaded position, not 0). READY/PLAYING hold a
 // position TC inside the current take; map it onto the shuttle span.
-// Display-only — commit-on-release remains the only writer of deck positions.
+// Display-only — the drag's throttled seeks are the only writers of deck
+// positions while dragging; this never fights an operator scrub.
 function syncFleetShuttleDisplay() {
   const s = cachedState;
   if (!s || fleetShuttleDragging) return;
@@ -452,13 +485,31 @@ let fleetShuttleDragging = false;
     if (els.cellShuttle.classList.contains('disabled')) return;
     fleetShuttleDragging = true;
     set(e.clientX);
-    const move = (ev) => set(ev.clientX);
+    // Live drag scrub (R-10): every pointermove updates the readout and
+    // schedules a throttled seek — one in flight at a time, the latest
+    // pointer position wins, superseded ticks are simply dropped (seeks are
+    // absolute targets, so a dropped tick is harmless: the next one carries
+    // the true position).
+    const move = (ev) => {
+      set(ev.clientX);
+      shuttlePendingPct = pct;
+      if (shuttleTimer || shuttleInFlight > 0) return;
+      shuttleTimer = setTimeout(() => {
+        shuttleTimer = null;
+        const p = shuttlePendingPct;
+        shuttlePendingPct = null;
+        if (p !== null) shuttleSendSeek(p);
+      }, SHUTTLE_TICK_MS);
+    };
     const up = (ev) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       set(ev.clientX);
+      clearTimeout(shuttleTimer);
+      shuttleTimer = null;
+      shuttlePendingPct = null;
       fleetShuttleDragging = false;
-      fleetShuttleCommit(pct); // commit on release (documented deviation)
+      fleetShuttleCommit(pct); // release: final frame-exact seek at the pointer
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -1040,9 +1091,14 @@ function wireDeckCard(card, deck) {
     });
   }
 
-  // Shuttle: solo deck, scrub commits on release via the verified per-deck
-  // seek (TC-addressed goto, readback-verified).
+  // Shuttle: solo deck, live drag scrub (R-10, same tick discipline as the
+  // fleet shuttle) — every move schedules a throttled per-deck seek (one in
+  // flight, latest position wins); release fires the final frame-exact seek
+  // at the pointer via the verified per-deck seek primitive.
   let pct = 0;
+  let deckShuttleTimer = null;
+  let deckShuttlePending = null;
+  let deckShuttleInFlight = 0;
   const setShuttle = (clientX) => {
     const r = card.shuttleTrack.getBoundingClientRect();
     pct = Math.max(0, Math.min(100, ((clientX - r.left) / r.width) * 100));
@@ -1050,14 +1106,44 @@ function wireDeckCard(card, deck) {
     card.shuttleTrack.querySelector('.handle').style.left = pct + '%';
     card.shuttleVal.textContent = Math.round(pct) + '%';
   };
+  const deckShuttleSeek = async (p) => {
+    const live = cachedState?.decks.find((d) => deckKey(d) === key);
+    const t = currentTake();
+    const fps = live ? masterFpsForDeck(live) : null;
+    if (!live?.uniqueId || !t?.startTc || !t.durationFrames || !fps) return false;
+    const frames = shuttlePctToFrames(p, t.durationFrames);
+    const startFrames = tcToFrames(t.startTc, fps);
+    if (startFrames === null || frames === null) return false;
+    const tc = formatFrames(startFrames + frames, fps);
+    deckShuttleInFlight += 1;
+    try {
+      const r = await deckControl(live.uniqueId, { action: 'seek', tc });
+      if (!r.ok) toast(`${key}: shuttle landing off by ${r.delta} frames`, true);
+    } catch (err) { toast(`${key}: ${err.message}`, true); }
+    finally { deckShuttleInFlight -= 1; refreshSoon(); }
+    return true;
+  };
   card.shuttleTrack.addEventListener('pointerdown', (e) => {
     if (card.controls.classList.contains('disabled')) return;
     setShuttle(e.clientX);
-    const move = (ev) => setShuttle(ev.clientX);
+    const move = (ev) => {
+      setShuttle(ev.clientX);
+      deckShuttlePending = pct;
+      if (deckShuttleTimer || deckShuttleInFlight > 0) return;
+      deckShuttleTimer = setTimeout(() => {
+        deckShuttleTimer = null;
+        const p = deckShuttlePending;
+        deckShuttlePending = null;
+        if (p !== null) deckShuttleSeek(p);
+      }, SHUTTLE_TICK_MS);
+    };
     const up = async (ev) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       setShuttle(ev.clientX);
+      clearTimeout(deckShuttleTimer);
+      deckShuttleTimer = null;
+      deckShuttlePending = null;
       const live = cachedState?.decks.find((d) => deckKey(d) === key);
       const t = currentTake();
       const fps = live ? masterFpsForDeck(live) : null;
@@ -1065,15 +1151,7 @@ function wireDeckCard(card, deck) {
         toast('Deck shuttle needs a verified current take + fps sample', true);
         return;
       }
-      const frames = shuttlePctToFrames(pct, t.durationFrames);
-      const startFrames = tcToFrames(t.startTc, fps);
-      if (startFrames === null) { toast(`${key}: ${t.takeName} start TC unreadable (${t.startTc})`, true); return; }
-      const tc = formatFrames(startFrames + frames, fps);
-      try {
-        const r = await deckControl(live.uniqueId, { action: 'seek', tc });
-        if (!r.ok) toast(`${key}: shuttle landing off by ${r.delta} frames`, true);
-      } catch (err) { toast(`${key}: ${err.message}`, true); }
-      refreshSoon();
+      await deckShuttleSeek(pct); // release: final frame-exact seek at the pointer
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
