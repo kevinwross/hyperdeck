@@ -2000,17 +2000,29 @@ export class FleetOrchestrator extends EventEmitter {
 
   /**
    * Play one take fleet-wide (R-47/D-2: one take per PLAY, never crossing
-   * into the next recording). Per deck: anchor → seek to the take in-point →
+   * into the next recording). Per deck: anchor → seek to the play in-point →
    * bound the playrange to the take → play at the fleet speed → verify the
    * play state by readback. Starts the end-of-playback watcher.
+   *
+   * The in-point is the loaded position when this play continues a READY
+   * load (Kevin field report 2026-12-29: scrub the shuttle to a mid-clip TC,
+   * press PLAY, and the fleet must start THERE — not at the clip head). The
+   * loaded targetTc is converted through each deck's own clip map and
+   * clamped into the take's [in, out] range (D-22); a deck that cannot
+   * convert falls back to the clip head, named in the result (policy b).
    *
    * @param {{takeName?: string, speedPct?: number, perDeckTimeoutMs?: number}} opts
    *   takeName omitted = play the currently loaded take (the UI's PLAY contract);
    *   nothing loaded refuses loudly instead of guessing a take.
    */
   async playTake({ takeName = null, speedPct = null, perDeckTimeoutMs = DEFAULT_DECK_TIMEOUT_MS } = {}) {
-    const name = takeName ?? this.loaded?.takeName ?? null;
+    // The loaded position belongs to the loaded take only: an explicit
+    // takeName that differs from the loaded take plays that take from its
+    // head, never from another take's scrub position.
+    const loadedTakeName = this.loaded?.takeName ?? null;
+    const name = takeName ?? loadedTakeName;
     if (!name) throw new Error('play needs takeName, or a loaded take (load a tag first)');
+    const playFromLoadedTc = name === loadedTakeName ? this.loaded?.targetTc ?? null : null;
     const take = this.takeManager?.takes.get(name);
     if (!take) throw new Error(`unknown take: ${name}`);
     if (!take.startTc) throw new Error(`take ${name} has no start TC yet (post-take verify pending)`);
@@ -2032,22 +2044,46 @@ export class FleetOrchestrator extends EventEmitter {
         const uid = this._uid(session);
         const deck = take.decks.find((d) => d.uniqueId === uid);
         if (!deck) throw new Error(`no deck record for ${uid} in take ${name}`);
-        // The take clip's own timeline entry is the in-point (bench
+        // The take clip's own timeline entry is the range anchor (bench
         // 2026-12-08): wait for /timelines/0 to publish it fully, then bound
-        // the playrange from its timelineIn — no TC→timeline conversion, no
-        // timeline-order assumptions, no fleet-startTc gap lookups.
+        // the playrange from its timelineIn — no timeline-order assumptions,
+        // no fleet-startTc gap lookups.
         const { entry, maxTl } = await this._waitTakeClip(session, deck);
         const fps = await session.getFps();
         const frames = deck.frameCount ?? (take.commandedDurationSec ? Math.round(take.commandedDurationSec * fps) : null);
-        const inFrames = entry.timelineIn;
+        const clipIn = entry.timelineIn;
         // D-22 clamp against the same fetched table; the verified clip's own
         // end wins when it is shorter than the commanded duration.
-        const outFrames = frames ? Math.min(inFrames + frames, maxTl) : undefined;
+        const outFrames = frames ? Math.min(clipIn + frames, maxTl) : undefined;
+        // The play in-point: the clip head, or the loaded scrub position when
+        // this play continues a READY load (field report 2026-12-29). The
+        // loaded TC is converted through this deck's own clip map and clamped
+        // into [clipIn, out]; a deck that cannot convert falls back to the
+        // head, named in the result (policy b — one bad deck never blocks).
+        let inFrames = clipIn;
+        let fromLoadedTc = false;
+        if (playFromLoadedTc) {
+          try {
+            const map = await this._buildMap(session);
+            const target = map.toTimeline(playFromLoadedTc);
+            if (target !== null) {
+              inFrames = outFrames !== undefined
+                ? map.clamp(target, clipIn, outFrames)
+                : Math.max(target, clipIn);
+              fromLoadedTc = true;
+            }
+          } catch { /* fall back to the clip head; the result flags it */ }
+        }
         if (outFrames !== undefined) {
-          await withTimeout(session.playrangeSetTimeline(inFrames, outFrames), perDeckTimeoutMs, `playrange ${uid}`);
+          await withTimeout(session.playrangeSetTimeline(clipIn, outFrames), perDeckTimeoutMs, `playrange ${uid}`);
         }
         await withTimeout(session.gotoTimeline(inFrames), perDeckTimeoutMs, `goto ${uid}`);
-        await withTimeout(session.play({ speedPct: speed }), perDeckTimeoutMs, `play ${uid}`);
+        // Play from the in-point in the same command (manual p.9 combinable
+        // parameters): a bare `play` resumes at the deck's current position,
+        // but passing `timeline:` pins the start explicitly — the playrange
+        // still bounds the take, the goto/readback already verified the
+        // landing, and the parameter makes the start deterministic.
+        await withTimeout(session.play({ speedPct: speed, timeline: inFrames }), perDeckTimeoutMs, `play ${uid}`);
         // Verify playback actually started (readback, not ack).
         const deadline = Date.now() + 3000;
         let playing = false;
@@ -2058,7 +2094,7 @@ export class FleetOrchestrator extends EventEmitter {
           } catch { /* keep polling */ }
           await new Promise((r) => setTimeout(r, 100));
         }
-        return { uniqueId: uid, inFrames, outFrames: outFrames ?? null, playing };
+        return { uniqueId: uid, inFrames, outFrames: outFrames ?? null, fromLoadedTc, playing };
       })
     );
     const results = settled.map((r, i) => (

@@ -132,6 +132,65 @@ test('playTake without takeName plays the loaded take; refuses loudly with nothi
   await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
 });
 
+test('playTake continues a READY load from the scrubbed position, not the clip head (field report 2026-12-29)', async (t) => {
+  const { orch, sessions } = await boot(t);
+  // A take long enough to scrub into the middle of.
+  const take = await makeTake(orch, { runMs: 5000 });
+  const startTcFrames = tcToFrames(take.startTc, 60);
+  // 1 s into the 5 s take — a mid-clip position well inside the clip. (The
+  // fake's wall-clock recording lands ~5 s; seeking beyond it would clamp
+  // to the table end and fail the position assertion.)
+  const midTc = formatFrames(startTcFrames + 60, 60); // 1 s in
+
+  // READY at a mid-clip position (what the shuttle scrub + tag load produce).
+  const seek = await orch.seekFleet({ tc: midTc });
+  assert.equal(seek.ok, true, `seek must land: ${JSON.stringify(seek.failed)}`);
+  orch.loaded = { tagId: 't1', takeName: take.takeName, targetTc: seek.targetTc, file: null, seeked: true };
+
+  const play = await orch.playTake({});
+  assert.equal(play.ok, true);
+  assert.equal(play.started, sessions.length);
+  // The play in-point is the scrub position in TIMELINE frames: the clip's
+  // timeline offset from its own start (timelineIn + the TC delta within the
+  // clip), not an absolute chain-TC frame.
+  const targetFrames = tcToFrames(seek.targetTc, 60) - startTcFrames;
+  for (const r of play.results) {
+    assert.equal(r.fromLoadedTc, true, `deck ${r.uniqueId} must play from the loaded TC`);
+    assert.ok(Math.abs(r.inFrames - targetFrames) <= 2,
+      `deck ${r.uniqueId} must be commanded at the scrubbed position, got ${r.inFrames} (want ~${targetFrames})`);
+  }
+  // The deck's position at play start sits at (or just past) the scrubbed
+  // in-point — the fake advances position from the wall clock, so allow a
+  // small elapsed-time tolerance rather than pinning to the exact frame.
+  for (const s of sessions) {
+    const pb = await s.getPlayback();
+    assert.ok(pb.position >= targetFrames - 2,
+      `deck must start at or past the scrubbed position, got ${pb.position}`);
+    const pr = await s.getPlayRange();
+    assert.ok(pr && pr.timelineIn <= targetFrames, 'the playrange still starts at the clip head');
+  }
+  await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+});
+
+test('playTake with an explicit different takeName ignores another take\'s loaded position', async (t) => {
+  const { orch } = await boot(t);
+  const takeA = await makeTake(orch, { take: 1, runMs: 1500 });
+  const takeB = await makeTake(orch, { take: 2, runMs: 1500 });
+
+  // Load take A at a mid position, then play take B explicitly: B must start
+  // from its own head, never from A's scrub position.
+  const startA = tcToFrames(takeA.startTc, 60);
+  const seek = await orch.seekFleet({ tc: formatFrames(startA + 400, 60) });
+  orch.loaded = { tagId: 't1', takeName: takeA.takeName, targetTc: seek.targetTc, file: null, seeked: true };
+
+  const play = await orch.playTake({ takeName: takeB.takeName });
+  assert.equal(play.ok, true);
+  for (const r of play.results) {
+    assert.equal(r.fromLoadedTc, false, 'an explicit different take plays from its head');
+  }
+  await waitFor(() => orch.fleetMode === 'IDLE', { timeout: 15000 });
+});
+
 test('fleet speed: presets apply fleet-wide; mid-play change takes effect (R-22/E-9)', async (t) => {
   const { orch, sessions } = await boot(t);
   const take = await makeTake(orch, { runMs: 2500 }); // long enough to observe speed
